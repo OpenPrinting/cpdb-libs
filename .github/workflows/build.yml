@@ -23,8 +23,14 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   build-matrix:
+    permissions:
+      contents: read
+      packages: write
     name: Build & Test (${{ matrix.arch }})
     runs-on: ${{ matrix.runs-on }}
     # Emulated legs are slow; give them plenty of headroom.

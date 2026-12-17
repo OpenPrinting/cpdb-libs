@@ -246,17 +246,10 @@ GDBusConnection *cpdbGetDbusConnection()
     return connection;
 }
 
-void cpdbConnectToDBus(cpdb_frontend_obj_t *f)
+static void cpdbSubscribePrinterSignals(cpdb_frontend_obj_t *f)
 {
-    GError *error = NULL;
     guint id;
 
-    if ((f->connection = cpdbGetDbusConnection()) == NULL)
-    {
-        loginfo("Couldn't connect to DBus\n");
-        return;
-    }
-    
     id = g_dbus_connection_signal_subscribe(f->connection,
                                        NULL,                            //Sender name
                                        "org.openprinting.PrintBackend", //Sender interface
@@ -292,16 +285,94 @@ void cpdbConnectToDBus(cpdb_frontend_obj_t *f)
                                        f,                                //user_data
                                        NULL);
     f->dbus_subscriptions = g_slist_prepend(f->dbus_subscriptions, GUINT_TO_POINTER(id));
+}
 
-
-    if (error)
+void cpdbConnectToDBus(cpdb_frontend_obj_t *f)
+{
+    if ((f->connection = cpdbGetDbusConnection()) == NULL)
     {
-        logerror("Error exporting frontend interface : %s\n", error->message);
+        loginfo("Couldn't connect to DBus\n");
         return;
     }
-    
+
+    cpdbSubscribePrinterSignals(f);
+
     cpdbActivateBackends(f); 
     
+}
+
+typedef struct
+{
+    cpdb_frontend_obj_t *f;
+    cpdb_async_frontend_callback caller_cb;
+    void *user_data;
+} cpdb_async_connect_obj_t;
+
+static void async_connect_cb (GObject *source_object, GAsyncResult *res, gpointer user_data)
+{
+    cpdb_async_connect_obj_t *a = user_data;
+    cpdb_frontend_obj_t *f = a->f;
+    GError *error = NULL;
+
+    f->connection = g_dbus_connection_new_for_address_finish (res, &error);
+    if (f->connection == NULL)
+    {
+        logerror("Error acquiring bus connection : %s\n",
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+        if (a->caller_cb)
+            a->caller_cb(f, FALSE, a->user_data);
+        g_free(a);
+        return;
+    }
+
+    logdebug("Acquired bus connection\n");
+    cpdbSubscribePrinterSignals(f);
+    cpdbActivateBackendsAsync(f, a->caller_cb, a->user_data);
+    g_free(a);
+}
+
+void cpdbConnectToDBusAsync(cpdb_frontend_obj_t *f,
+                            cpdb_async_frontend_callback caller_cb,
+                            void *user_data)
+{
+    gchar *bus_addr;
+    GError *error = NULL;
+    cpdb_async_connect_obj_t *a;
+
+    if (f == NULL)
+    {
+        logwarn("Invalid parameters: cpdbConnectToDBusAsync()\n");
+        if (caller_cb)
+            caller_cb(f, FALSE, user_data);
+        return;
+    }
+
+    bus_addr = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, NULL, &error);
+    if (bus_addr == NULL)
+    {
+        logerror("Error acquiring bus address : %s\n",
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+        if (caller_cb)
+            caller_cb(f, FALSE, user_data);
+        return;
+    }
+
+    a = g_new0(cpdb_async_connect_obj_t, 1);
+    a->f = f;
+    a->caller_cb = caller_cb;
+    a->user_data = user_data;
+
+    g_dbus_connection_new_for_address(bus_addr,
+                                      G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT |
+                                      G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION,
+                                      NULL,
+                                      NULL,
+                                      async_connect_cb,
+                                      a);
+
+    g_free(bus_addr);
 }
 
 void stopListingLookup(gpointer key, gpointer value, gpointer user_data){
@@ -331,6 +402,9 @@ void cpdbDisconnectFromDBus(cpdb_frontend_obj_t *f)
     g_clear_object(&f->connection);
 }
 
+/* Ingest a "a(v)" printer list into the frontend and drop printers of this
+ * backend that are no longer reported. Shared by the synchronous and
+ * asynchronous refresh paths so both behave identically. */
 static void cpdbIngestPrinterList(cpdb_frontend_obj_t *f, GVariant *printers)
 {
     GVariantIter iter;
@@ -447,6 +521,85 @@ bool cpdbRefreshPrinterList(cpdb_frontend_obj_t *f, const char *backend)
     return true;
 }
 
+typedef struct
+{
+    cpdb_frontend_obj_t *f;
+    cpdb_async_frontend_callback caller_cb;
+    void *user_data;
+    char *backend;
+} cpdb_async_refresh_obj_t;
+
+static void async_refresh_printers_cb (PrintBackend *proxy,
+                                       GAsyncResult *res,
+                                       gpointer user_data)
+{
+    cpdb_async_refresh_obj_t *r = user_data;
+    cpdb_frontend_obj_t *f = r->f;
+    GError *error = NULL;
+    GVariant *printers;
+    int num_printers;
+    gboolean success;
+
+    success = print_backend_call_get_all_printers_finish(proxy, &num_printers,
+                                                         &printers, res, &error);
+    if (!success)
+    {
+        logerror("Error getting %s printer list : %s\n",
+                 r->backend,
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+    }
+    else
+    {
+        logdebug("Fetched %d printers from backend %s\n", num_printers, r->backend);
+        cpdbIngestPrinterList(f, printers);
+        cpdbRemoveStalePrinters(f, r->backend, printers);
+        g_variant_unref(printers);
+    }
+
+    if (r->caller_cb)
+        r->caller_cb(f, success, r->user_data);
+
+    g_free(r->backend);
+    g_free(r);
+}
+
+void cpdbRefreshPrinterListAsync(cpdb_frontend_obj_t *f,
+                                 const char *backend,
+                                 cpdb_async_frontend_callback caller_cb,
+                                 void *user_data)
+{
+    PrintBackend *proxy;
+    cpdb_async_refresh_obj_t *r;
+
+    if (f == NULL || backend == NULL)
+    {
+        logwarn("Invalid parameters: cpdbRefreshPrinterListAsync()\n");
+        if (caller_cb)
+            caller_cb(f, FALSE, user_data);
+        return;
+    }
+
+    if ((proxy = g_hash_table_lookup(f->backend, backend)) == NULL)
+    {
+        logerror("Couldn't get %s proxy object\n", backend);
+        if (caller_cb)
+            caller_cb(f, FALSE, user_data);
+        return;
+    }
+
+    r = g_new0(cpdb_async_refresh_obj_t, 1);
+    r->f = f;
+    r->caller_cb = caller_cb;
+    r->user_data = user_data;
+    r->backend = g_strdup(backend);
+
+    print_backend_call_get_all_printers(proxy,
+                                        NULL,
+                                        (GAsyncReadyCallback) async_refresh_printers_cb,
+                                        r);
+}
+
 // Helper function to add existing backends to a hash table
 static void add_to_hash_table(gpointer key, gpointer value, gpointer user_data) {
     GHashTable *hash_table = (GHashTable *)user_data;
@@ -547,6 +700,357 @@ void cpdbActivateBackends(cpdb_frontend_obj_t *f) {
 
     if (f->hide_remote) cpdbHideRemotePrinters(f);
     if (f->hide_temporary) cpdbHideTemporaryPrinters(f);
+}
+
+/* -------------------- asynchronous backend activation -------------------- */
+
+typedef struct _cpdb_async_activate_obj cpdb_async_activate_obj_t;
+
+typedef struct
+{
+    cpdb_async_activate_obj_t *a;
+    char *service_name;
+    char *backend_suffix;
+    gboolean fetch_printers;
+} cpdb_async_backend_obj_t;
+
+struct _cpdb_async_activate_obj
+{
+    cpdb_frontend_obj_t *f;
+    cpdb_async_frontend_callback caller_cb;
+    void *user_data;
+
+    GDBusProxy *dbus_proxy;
+    GHashTable *existing_backends; /* borrowed keys from f->backend */
+    GHashTable *pending_backends;  /* owned copies of backend suffixes */
+    int name_list_index;
+    guint pending_calls;
+    gboolean listing_done;
+    gboolean any_listing_ok;
+    int failures;
+};
+
+static const char * const activate_name_lists[] = {
+    "ListNames",
+    "ListActivatableNames",
+    NULL
+};
+
+static void async_activate_list_next (cpdb_async_activate_obj_t *a);
+static void async_activate_final_cb (cpdb_frontend_obj_t *f, int status,
+                                     void *user_data);
+static void async_activate_backend_proxy_cb (GObject *source,
+                                             GAsyncResult *res,
+                                             gpointer user_data);
+static void async_activate_printers_cb (PrintBackend *proxy,
+                                        GAsyncResult *res,
+                                        gpointer user_data);
+
+static void async_activate_finalize (cpdb_async_activate_obj_t *a)
+{
+    if (a->caller_cb)
+        a->caller_cb(a->f, a->failures == 0, a->user_data);
+    g_free(a);
+}
+
+static void async_activate_final_cb (cpdb_frontend_obj_t *f, int status,
+                                     void *user_data)
+{
+    (void) f;
+    (void) status;
+    async_activate_finalize(user_data);
+}
+
+static void async_activate_hide_temporary_cb (cpdb_frontend_obj_t *f,
+                                              int status, void *user_data)
+{
+    cpdb_async_activate_obj_t *a = user_data;
+
+    if (f->hide_temporary)
+        cpdbHideTemporaryPrintersAsync(f, async_activate_final_cb, a);
+    else
+        async_activate_final_cb(f, status, a);
+}
+
+static void async_activate_maybe_finish (cpdb_async_activate_obj_t *a)
+{
+    cpdb_frontend_obj_t *f = a->f;
+    GHashTableIter iter;
+    gpointer key, value;
+
+    if (!a->listing_done || a->pending_calls > 0)
+        return;
+
+    /* Remove backends that are no longer present, but only when we actually
+     * got a name list, otherwise a failing bus would wipe all backends. */
+    if (a->any_listing_ok)
+    {
+        g_hash_table_iter_init(&iter, a->existing_backends);
+        while (g_hash_table_iter_next(&iter, &key, &value))
+        {
+            loginfo("Removing backend %s\n", (char *) key);
+            g_hash_table_remove(f->backend, key);
+            f->num_backends--;
+            g_hash_table_iter_remove(&iter);
+        }
+    }
+
+    g_hash_table_destroy(a->existing_backends);
+    g_hash_table_destroy(a->pending_backends);
+    g_clear_object(&a->dbus_proxy);
+
+    /* Use the async variants here too: the synchronous ones would block the
+     * caller's main loop with one D-Bus call per backend. */
+    if (f->hide_remote)
+    {
+        cpdbHideRemotePrintersAsync(f, async_activate_hide_temporary_cb, a);
+        return;
+    }
+    if (f->hide_temporary)
+    {
+        cpdbHideTemporaryPrintersAsync(f, async_activate_final_cb, a);
+        return;
+    }
+
+    async_activate_finalize(a);
+}
+
+static void async_activate_process_service (cpdb_async_activate_obj_t *a,
+                                            const char *service_name)
+{
+    cpdb_frontend_obj_t *f = a->f;
+    cpdb_async_backend_obj_t *b;
+    size_t len = strlen(CPDB_BACKEND_PREFIX);
+    char *backend_suffix;
+    gboolean was_existing;
+
+    if (!g_str_has_prefix(service_name, CPDB_BACKEND_PREFIX))
+        return;
+
+    backend_suffix = g_strdup(service_name + len);
+    was_existing = g_hash_table_contains(a->existing_backends, backend_suffix);
+    g_hash_table_remove(a->existing_backends, backend_suffix);
+
+    /* The backend may already be set up, or still being set up after
+     * having been found in the previous name list */
+    if (g_hash_table_lookup(f->backend, backend_suffix) != NULL ||
+        g_hash_table_contains(a->pending_backends, backend_suffix))
+    {
+        g_free(backend_suffix);
+        return;
+    }
+
+    loginfo("Found backend %s (%s)\n", backend_suffix,
+            a->name_list_index ? "Starting now" : "Already running");
+
+    b = g_new0(cpdb_async_backend_obj_t, 1);
+    b->a = a;
+    b->service_name = g_strdup(service_name);
+    b->backend_suffix = backend_suffix;
+    b->fetch_printers = !was_existing;
+
+    g_hash_table_add(a->pending_backends, g_strdup(backend_suffix));
+    a->pending_calls++;
+
+    print_backend_proxy_new(f->connection,
+                            G_DBUS_PROXY_FLAGS_NONE,
+                            service_name,
+                            CPDB_BACKEND_OBJ_PATH,
+                            NULL,
+                            async_activate_backend_proxy_cb,
+                            b);
+}
+
+static void async_activate_list_cb (GDBusProxy *proxy,
+                                    GAsyncResult *res,
+                                    gpointer user_data)
+{
+    cpdb_async_activate_obj_t *a = user_data;
+    GError *error = NULL;
+    GVariant *service_names_tuple, *service_names;
+    GVariantIter iter;
+    char *service_name;
+
+    service_names_tuple = g_dbus_proxy_call_finish(proxy, res, &error);
+    if (service_names_tuple == NULL)
+    {
+        logerror("Couldn't get service names (%s): %s\n",
+                 activate_name_lists[a->name_list_index],
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+        a->failures++;
+    }
+    else
+    {
+        a->any_listing_ok = TRUE;
+        service_names = g_variant_get_child_value(service_names_tuple, 0);
+        g_variant_iter_init(&iter, service_names);
+        while (g_variant_iter_next(&iter, "s", &service_name))
+        {
+            async_activate_process_service(a, service_name);
+            g_free(service_name);
+        }
+        g_variant_unref(service_names);
+        g_variant_unref(service_names_tuple);
+    }
+
+    a->name_list_index++;
+    async_activate_list_next(a);
+}
+
+static void async_activate_list_next (cpdb_async_activate_obj_t *a)
+{
+    if (activate_name_lists[a->name_list_index] != NULL)
+    {
+        g_dbus_proxy_call(a->dbus_proxy,
+                          activate_name_lists[a->name_list_index],
+                          NULL,
+                          G_DBUS_CALL_FLAGS_NONE,
+                          -1,
+                          NULL,
+                          (GAsyncReadyCallback) async_activate_list_cb,
+                          a);
+        return;
+    }
+
+    a->listing_done = TRUE;
+    async_activate_maybe_finish(a);
+}
+
+static void async_activate_dbus_proxy_cb (GObject *source,
+                                          GAsyncResult *res,
+                                          gpointer user_data)
+{
+    cpdb_async_activate_obj_t *a = user_data;
+    GError *error = NULL;
+
+    a->dbus_proxy = g_dbus_proxy_new_finish(res, &error);
+    if (a->dbus_proxy == NULL)
+    {
+        logerror("Error getting dbus proxy: %s\n",
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+        a->failures++;
+        a->listing_done = TRUE;
+        async_activate_maybe_finish(a);
+        return;
+    }
+
+    async_activate_list_next(a);
+}
+
+static void async_activate_backend_proxy_cb (GObject *source,
+                                             GAsyncResult *res,
+                                             gpointer user_data)
+{
+    cpdb_async_backend_obj_t *b = user_data;
+    cpdb_async_activate_obj_t *a = b->a;
+    cpdb_frontend_obj_t *f = a->f;
+    GError *error = NULL;
+    PrintBackend *proxy;
+
+    proxy = print_backend_proxy_new_finish(res, &error);
+    g_hash_table_remove(a->pending_backends, b->backend_suffix);
+
+    if (proxy == NULL)
+    {
+        logerror("Error creating backend proxy for %s : %s\n",
+                 b->service_name,
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+        a->pending_calls--;
+        g_free(b->service_name);
+        g_free(b->backend_suffix);
+        g_free(b);
+        async_activate_maybe_finish(a);
+        return;
+    }
+
+    g_hash_table_insert(f->backend, g_strdup(b->backend_suffix), proxy);
+    f->num_backends++;
+
+    if (b->fetch_printers)
+    {
+        print_backend_call_get_all_printers(proxy,
+                                            NULL,
+                                            (GAsyncReadyCallback) async_activate_printers_cb,
+                                            b);
+        return;
+    }
+
+    a->pending_calls--;
+    g_free(b->service_name);
+    g_free(b->backend_suffix);
+    g_free(b);
+    async_activate_maybe_finish(a);
+}
+
+static void async_activate_printers_cb (PrintBackend *proxy,
+                                        GAsyncResult *res,
+                                        gpointer user_data)
+{
+    cpdb_async_backend_obj_t *b = user_data;
+    cpdb_async_activate_obj_t *a = b->a;
+    GError *error = NULL;
+    GVariant *printers;
+    int num_printers;
+
+    if (!print_backend_call_get_all_printers_finish(proxy, &num_printers,
+                                                    &printers, res, &error))
+    {
+        logerror("Error getting %s printer list : %s\n",
+                 b->backend_suffix,
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+    }
+    else
+    {
+        logdebug("Fetched %d printers from backend %s\n",
+                 num_printers, b->backend_suffix);
+        cpdbIngestPrinterList(a->f, printers);
+        g_variant_unref(printers);
+    }
+
+    a->pending_calls--;
+    g_free(b->service_name);
+    g_free(b->backend_suffix);
+    g_free(b);
+    async_activate_maybe_finish(a);
+}
+
+void cpdbActivateBackendsAsync(cpdb_frontend_obj_t *f,
+                               cpdb_async_frontend_callback caller_cb,
+                               void *user_data)
+{
+    cpdb_async_activate_obj_t *a;
+
+    if (f == NULL || f->connection == NULL)
+    {
+        logwarn("Invalid parameters: cpdbActivateBackendsAsync()\n");
+        if (caller_cb)
+            caller_cb(f, FALSE, user_data);
+        return;
+    }
+
+    a = g_new0(cpdb_async_activate_obj_t, 1);
+    a->f = f;
+    a->caller_cb = caller_cb;
+    a->user_data = user_data;
+    a->existing_backends = g_hash_table_new(g_str_hash, g_str_equal);
+    a->pending_backends = g_hash_table_new_full(g_str_hash, g_str_equal,
+                                               g_free, NULL);
+    g_hash_table_foreach(f->backend, add_to_hash_table, a->existing_backends);
+
+    logdebug("Activating backends asynchronously\n");
+    g_dbus_proxy_new(f->connection,
+                     G_DBUS_PROXY_FLAGS_NONE,
+                     NULL,
+                     "org.freedesktop.DBus",
+                     "/org/freedesktop/DBus",
+                     "org.freedesktop.DBus",
+                     NULL,
+                     async_activate_dbus_proxy_cb,
+                     a);
 }
 
 gpointer background_thread(gpointer user_data) {
@@ -759,6 +1263,124 @@ void cpdbUnhideTemporaryPrinters(cpdb_frontend_obj_t *f)
     loginfo("Unhiding temporary printers\n");
     g_hash_table_foreach(f->backend, showTemporaryLookup, NULL);
     
+}
+
+typedef struct
+{
+    cpdb_frontend_obj_t *f;
+    cpdb_async_frontend_callback caller_cb;
+    void *user_data;
+    gboolean (*finish)(PrintBackend *, GAsyncResult *, GError **);
+    guint pending;
+    int failures;
+} cpdb_async_show_obj_t;
+
+static void async_show_maybe_finish(cpdb_async_show_obj_t *a)
+{
+    if (a->pending > 0)
+        return;
+
+    if (a->caller_cb)
+        a->caller_cb(a->f, a->failures == 0, a->user_data);
+    g_free(a);
+}
+
+static void async_show_cb(PrintBackend *proxy, GAsyncResult *res, gpointer user_data)
+{
+    cpdb_async_show_obj_t *a = user_data;
+    GError *error = NULL;
+
+    if (!a->finish(proxy, res, &error))
+    {
+        logerror("Error changing printer visibility : %s\n",
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+        a->failures++;
+    }
+
+    a->pending--;
+    async_show_maybe_finish(a);
+}
+
+static void cpdbShowPrintersAsync(cpdb_frontend_obj_t *f,
+                                  gboolean remote,
+                                  gboolean visible,
+                                  cpdb_async_frontend_callback caller_cb,
+                                  void *user_data)
+{
+    cpdb_async_show_obj_t *a;
+    GHashTableIter iter;
+    gpointer key, value;
+
+    if (f == NULL)
+    {
+        logwarn("Invalid parameters: async printer visibility function\n");
+        if (caller_cb)
+            caller_cb(f, FALSE, user_data);
+        return;
+    }
+
+    a = g_new0(cpdb_async_show_obj_t, 1);
+    a->f = f;
+    a->caller_cb = caller_cb;
+    a->user_data = user_data;
+    a->pending = g_hash_table_size(f->backend);
+
+    if (a->pending == 0)
+    {
+        async_show_maybe_finish(a);
+        return;
+    }
+
+    g_hash_table_iter_init(&iter, f->backend);
+    if (remote)
+    {
+        a->finish = print_backend_call_show_remote_printers_finish;
+        while (g_hash_table_iter_next(&iter, &key, &value))
+            print_backend_call_show_remote_printers(value, visible, NULL,
+                                                    (GAsyncReadyCallback) async_show_cb,
+                                                    a);
+    }
+    else
+    {
+        a->finish = print_backend_call_show_temporary_printers_finish;
+        while (g_hash_table_iter_next(&iter, &key, &value))
+            print_backend_call_show_temporary_printers(value, visible, NULL,
+                                                       (GAsyncReadyCallback) async_show_cb,
+                                                       a);
+    }
+}
+
+void cpdbHideRemotePrintersAsync(cpdb_frontend_obj_t *f,
+                                 cpdb_async_frontend_callback caller_cb,
+                                 void *user_data)
+{
+    loginfo("Hiding remote printers\n");
+    cpdbShowPrintersAsync(f, TRUE, FALSE, caller_cb, user_data);
+}
+
+void cpdbUnhideRemotePrintersAsync(cpdb_frontend_obj_t *f,
+                                   cpdb_async_frontend_callback caller_cb,
+                                   void *user_data)
+{
+    loginfo("Unhiding remote printers\n");
+    cpdbShowPrintersAsync(f, TRUE, TRUE, caller_cb, user_data);
+}
+
+void cpdbHideTemporaryPrintersAsync(cpdb_frontend_obj_t *f,
+                                    cpdb_async_frontend_callback caller_cb,
+                                    void *user_data)
+{
+    loginfo("Hiding temporary printers\n");
+    cpdbShowPrintersAsync(f, FALSE, FALSE, caller_cb, user_data);
+}
+
+void cpdbUnhideTemporaryPrintersAsync(cpdb_frontend_obj_t *f,
+                                      cpdb_async_frontend_callback caller_cb,
+                                      void *user_data)
+{
+    loginfo("Unhiding temporary printers\n");
+    cpdbShowPrintersAsync(f, FALSE, TRUE, caller_cb, user_data);
 }
 
 cpdb_printer_obj_t *cpdbFindPrinterObj(cpdb_frontend_obj_t *f,
@@ -1131,6 +1753,126 @@ char *cpdbGetState(cpdb_printer_obj_t *p)
     logdebug("Obtained state=%s; for %s %s\n", 
                 p->state, p->id, p->backend_name);
     return p->state;
+}
+
+typedef struct
+{
+    cpdb_printer_obj_t *p;
+    cpdb_async_callback caller_cb;
+    void *user_data;
+} cpdb_async_printer_obj_t;
+
+static void async_is_accepting_jobs_cb(PrintBackend *proxy,
+                                      GAsyncResult *res,
+                                      gpointer user_data)
+{
+    cpdb_async_printer_obj_t *a = user_data;
+    cpdb_printer_obj_t *p = a->p;
+    GError *error = NULL;
+    gboolean accepting = FALSE;
+
+    if (!print_backend_call_is_accepting_jobs_finish(proxy, &accepting, res, &error))
+    {
+        logerror("Error getting accepting_jobs status for %s %s : %s\n",
+                 p->id, p->backend_name,
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+        if (a->caller_cb)
+            a->caller_cb(p, FALSE, a->user_data);
+    }
+    else
+    {
+        p->accepting_jobs = accepting;
+        logdebug("Obtained accepting_jobs=%d; for %s %s\n",
+                 p->accepting_jobs, p->id, p->backend_name);
+        if (a->caller_cb)
+            a->caller_cb(p, TRUE, a->user_data);
+    }
+
+    g_free(a);
+}
+
+void cpdbIsAcceptingJobsAsync(cpdb_printer_obj_t *p,
+                              cpdb_async_callback caller_cb,
+                              void *user_data)
+{
+    cpdb_async_printer_obj_t *a;
+
+    if (p == NULL || p->backend_proxy == NULL)
+    {
+        logwarn("Invalid parameters: cpdbIsAcceptingJobsAsync()\n");
+        if (caller_cb)
+            caller_cb(p, FALSE, user_data);
+        return;
+    }
+
+    a = g_new0(cpdb_async_printer_obj_t, 1);
+    a->p = p;
+    a->caller_cb = caller_cb;
+    a->user_data = user_data;
+
+    print_backend_call_is_accepting_jobs(p->backend_proxy,
+                                         p->id,
+                                         NULL,
+                                         (GAsyncReadyCallback) async_is_accepting_jobs_cb,
+                                         a);
+}
+
+static void async_get_state_cb(PrintBackend *proxy,
+                               GAsyncResult *res,
+                               gpointer user_data)
+{
+    cpdb_async_printer_obj_t *a = user_data;
+    cpdb_printer_obj_t *p = a->p;
+    GError *error = NULL;
+    char *state = NULL;
+
+    if (!print_backend_call_get_printer_state_finish(proxy, &state, res, &error))
+    {
+        logerror("Error getting printer state for %s %s : %s\n",
+                 p->id, p->backend_name,
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+        if (a->caller_cb)
+            a->caller_cb(p, FALSE, a->user_data);
+    }
+    else
+    {
+        g_free(p->state);
+        p->state = state;
+        logdebug("Obtained state=%s; for %s %s\n",
+                 p->state, p->id, p->backend_name);
+        if (a->caller_cb)
+            a->caller_cb(p, TRUE, a->user_data);
+    }
+
+    g_free(a);
+}
+
+void cpdbGetStateAsync(cpdb_printer_obj_t *p,
+                       cpdb_async_callback caller_cb,
+                       void *user_data)
+{
+    cpdb_async_printer_obj_t *a;
+
+    if (p == NULL || p->backend_proxy == NULL)
+    {
+        logwarn("Invalid parameters: cpdbGetStateAsync()\n");
+        if (caller_cb)
+            caller_cb(p, FALSE, user_data);
+        return;
+    }
+
+    a = g_new0(cpdb_async_printer_obj_t, 1);
+    a->p = p;
+    a->caller_cb = caller_cb;
+    a->user_data = user_data;
+
+    print_backend_call_get_printer_state(p->backend_proxy,
+                                         p->id,
+                                         NULL,
+                                         (GAsyncReadyCallback) async_get_state_cb,
+                                         a);
 }
 
 cpdb_options_t *cpdbGetAllOptions(cpdb_printer_obj_t *p)

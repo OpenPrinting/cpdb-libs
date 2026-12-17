@@ -241,6 +241,7 @@ GDBusConnection *cpdbGetDbusConnection()
     if (error)
     {
         logerror("Error acquiring bus connection : %s\n", error->message);
+        g_error_free(error);
         return NULL;
     }
     logdebug("Acquired bus connection\n");
@@ -487,6 +488,7 @@ static void fetchPrinterListFromBackend(cpdb_frontend_obj_t *f, const char *back
     if (error)
     {
         logerror("Error getting %s printer list : %s\n", backend, error->message);
+        g_error_free(error);
         return;
     }
     logdebug("Fetched %d printers from backend %s\n", num_printers, backend);
@@ -513,6 +515,7 @@ bool cpdbRefreshPrinterList(cpdb_frontend_obj_t *f, const char *backend)
     if (error) 
     { 
         logerror("Error getting %s printer list : %s\n", backend, error->message); 
+        g_error_free(error);
         return false; 
     } 
     logdebug("Fetched %d printers from backend %s\n", num_printers, backend);
@@ -1108,6 +1111,7 @@ PrintBackend *cpdbCreateBackend(GDBusConnection *connection,
     {
         logerror("Error creating backend proxy for %s : %s\n",
                     service_name, error->message);
+        g_error_free(error);
         return NULL;
     }
     return proxy;
@@ -1192,6 +1196,7 @@ void getAllPrintersLookup(gpointer key, gpointer value, gpointer user_data){
     if (error)
     {
         logerror("Error getting printer list : %s\n", error->message);
+        g_error_free(error);
         return;
     }
     g_variant_iter_init(&iter, printers);
@@ -1437,6 +1442,7 @@ cpdb_printer_obj_t *cpdbGetDefaultPrinterForBackend(cpdb_frontend_obj_t *f,
     {
         logerror("Error getting default printer for backend %s : %s\n",
                  backend_name, error->message);
+        g_error_free(error);
         return NULL;
     }
     
@@ -1727,6 +1733,7 @@ gboolean cpdbIsAcceptingJobs(cpdb_printer_obj_t *p)
     {
         logerror("Error getting accepting_jobs status for %s %s : %s\n",
                     p->id, p->backend_name, error->message);
+        g_error_free(error);
         return FALSE;
     }
 
@@ -1748,6 +1755,7 @@ char *cpdbGetState(cpdb_printer_obj_t *p)
     {
         logerror("Error getting printer state for %s %s : %s\n",
                     p->id, p->backend_name, error->message);
+        g_error_free(error);
         return NULL;
     }
 
@@ -1906,6 +1914,7 @@ cpdb_options_t *cpdbGetAllOptions(cpdb_printer_obj_t *p)
     {
         logerror("Error getting printer options for %s %s : %s\n",
                     p->id, p->backend_name, error->message);
+        g_error_free(error);
         return NULL;
     }
 
@@ -2150,8 +2159,10 @@ cpdb_option_t *cpdbGetOption(cpdb_printer_obj_t *p,
         logwarn("Invalid params: cpdbGetOption()\n");
         return NULL;
     }
-    cpdbGetAllOptions(p);
-    return (cpdb_option_t *)(g_hash_table_lookup(p->options->table, name));
+    cpdb_options_t *opts = cpdbGetAllOptions(p);
+    if (opts == NULL)
+        return NULL;
+    return (cpdb_option_t *)(g_hash_table_lookup(opts->table, name));
 }
 
 char *cpdbGetDefault(cpdb_printer_obj_t *p,
@@ -2241,21 +2252,47 @@ char *cpdbPrintFileWithJobTitle(cpdb_printer_obj_t *p,
     size_t bytesRead;
 
     while ((bytesRead = fread(buffer, 1, sizeof(buffer), file)) > 0) {
-        if (write(fd, buffer, bytesRead) != bytesRead) {
-            fclose(file);
-            close(fd);
-            /*
-            * socket_path is NULL when cpdbPrintFD used the FD path (printFd).
-            * Only unlink and free when it was populated by the socket fallback.
-            */
-            if(socket_path != NULL) {
-                unlink(socket_path);
-                g_free(socket_path);
+        size_t written = 0;
+
+        /* write() can write fewer bytes than requested and can be
+         * interrupted, so keep going until the whole chunk is sent. */
+        while (written < bytesRead) {
+            ssize_t n = write(fd, buffer + written, bytesRead - written);
+
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue;
+
+                fclose(file);
+                close(fd);
+                /*
+                * socket_path is NULL when cpdbPrintFD used the FD path (printFd).
+                * Only unlink and free when it was populated by the socket fallback.
+                */
+                if(socket_path != NULL) {
+                    unlink(socket_path);
+                    g_free(socket_path);
+                }
+                g_free(jobid);
+                logerror("Error sending file %s on %s %s: %s\n",
+                         file_path, p->id, p->backend_name, strerror(errno));
+                return NULL;
             }
-            logerror("Error sending file %s on %s %s: %s\n",
-                     file_path, p->id, p->backend_name, strerror(errno));
-            return NULL;
+            written += (size_t) n;
         }
+    }
+
+    if (ferror(file)) {
+        fclose(file);
+        close(fd);
+        if (socket_path != NULL) {
+            unlink(socket_path);
+            g_free(socket_path);
+        }
+        g_free(jobid);
+        logerror("Error reading file %s on %s %s\n",
+                 file_path, p->id, p->backend_name);
+        return NULL;
     }
 
     fclose(file);
@@ -2438,6 +2475,7 @@ char *cpdbPrintSocket(cpdb_printer_obj_t *p, char **jobid, const char *title)
     if (error) {
         logerror("Error opening socket on %s %s : %s\n", 
                     p->id, p->backend_name, error->message);
+        g_error_free(error);
         return NULL;
     }
     
@@ -2934,6 +2972,7 @@ void cpdbPicklePrinterToFile(cpdb_printer_obj_t *p,
     {
         logerror("Error keeping backend %s alive : %s\n",
                     p->backend_name, error->message);
+        g_error_free(error);
         return;
     }
     loginfo("Keeping backend %s alive\n", p->backend_name);
@@ -3034,6 +3073,7 @@ cpdb_printer_obj_t *cpdbResurrectPrinterFromFile(const char *filename)
     {
         logerror("Error replacing resurrected printer : %s\n",
                     error->message); 
+        g_error_free(error);
         goto failed;
     }
 
@@ -3767,6 +3807,7 @@ void cpdbGetAllTranslations(cpdb_printer_obj_t *p,
     {
         logerror("Error getting printer translations in %s for %s %s : %s\n",
                     locale, p->id, p->backend_name, error->message);
+        g_error_free(error);
         return;
     }
     logdebug("Fetched translations for printer %s %s\n", p->id, p->backend_name);
@@ -3895,8 +3936,18 @@ char *cpdbGetOptionTranslationFromTable(cpdb_printer_obj_t *p,
 cpdb_media_t *cpdbGetMedia(cpdb_printer_obj_t *p,
                            const char *media)
 {
-    cpdbGetAllOptions(p);
-    return (cpdb_media_t *) g_hash_table_lookup(p->options->media, media);
+    cpdb_options_t *opts;
+
+    if (p == NULL || media == NULL)
+    {
+        logwarn("Invalid params: cpdbGetMedia()\n");
+        return NULL;
+    }
+
+    opts = cpdbGetAllOptions(p);
+    if (opts == NULL)
+        return NULL;
+    return (cpdb_media_t *) g_hash_table_lookup(opts->media, media);
 }
 
 int cpdbGetMediaSize(cpdb_printer_obj_t *p,

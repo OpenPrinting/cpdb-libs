@@ -18,44 +18,44 @@ static int                  cpdbSetDefaultPrinter           (const char *       
 
 static void                 cpdbDeleteTranslations          (cpdb_printer_obj_t *       printer_obj);
 
-static void                 cpdbUnpackOptions               (int                        num_options,
+static void                 unpack_options               (int                        num_options,
                                                              GVariant *                 var,
                                                              int                        num_media,
                                                              GVariant *                 media_var,
                                                              cpdb_options_t *           options);
 
-static void                 cpdbUnpackCapabilities         (int                        num_capabilities,
+static void                 unpack_capabilities         (int                        num_capabilities,
                                                              GVariant *                 var,
                                                              int                        num_media,
                                                              GVariant *                 media_var,
                                                              cpdb_capabilities_t *      capabilities);
-static GHashTable *         cpdbUnpackTranslations          (GVariant *                 translations);
+static GHashTable *         unpack_translations          (GVariant *                 translations);
 static void                 add_to_hash_table               (gpointer                   key,
                                                               gpointer                   value, 
                                                               gpointer                   user_data);
 static cpdb_capabilities_t *options_to_capabilities         (cpdb_options_t *           opts);
 
-static char *           cpdbLangBase                        (const char *               locale);
+static char *           lang_base                        (const char *               locale);
 
 static gboolean          cpdbTrUsable                       (const char *               translation,
                                                              const char *               raw_name);
 
-static char *           cpdbTrFetchOption                   (cpdb_printer_obj_t *       p,
+static char *           tr_fetch_option                   (cpdb_printer_obj_t *       p,
                                                              const char *               option_name,
                                                              const char *               unused,
                                                              const char *               locale);
 
-static char *           cpdbTrFetchChoice                   (cpdb_printer_obj_t *       p,
+static char *           tr_fetch_choice                   (cpdb_printer_obj_t *       p,
                                                              const char *               choice_name,
                                                              const char *               option_name,
                                                              const char *               locale);
 
-static char *           cpdbTrFetchGroup                    (cpdb_printer_obj_t *       p,
+static char *           tr_fetch_group                    (cpdb_printer_obj_t *       p,
                                                              const char *               group_name,
                                                              const char *               unused,
                                                              const char *               locale);
 
-static char *           cpdbTrLadder                        (cpdb_printer_obj_t *       p,
+static char *           tr_ladder                        (cpdb_printer_obj_t *       p,
                                                              const char *               raw_name,
                                                              const char *               locale,
                                                              char *                     cache_key,
@@ -66,7 +66,7 @@ static char *           cpdbTrLadder                        (cpdb_printer_obj_t 
                                                                                              const char *),
                                                              cpdb_translation_quality_t *quality);
 
-static cpdb_capabilities_t *cpdbFetchCapabilities           (cpdb_printer_obj_t *       p,
+static cpdb_capabilities_t *fetch_capabilities           (cpdb_printer_obj_t *       p,
                                                              const char *               locale);
 
 static void             cpdbMergeTranslationTiers           (cpdb_capabilities_t *      caps,
@@ -247,7 +247,7 @@ GDBusConnection *cpdbGetDbusConnection()
     return connection;
 }
 
-static void cpdbSubscribePrinterSignals(cpdb_frontend_obj_t *f)
+static void subscribe_printer_signals(cpdb_frontend_obj_t *f)
 {
     guint id;
 
@@ -296,7 +296,7 @@ void cpdbConnectToDBus(cpdb_frontend_obj_t *f)
         return;
     }
 
-    cpdbSubscribePrinterSignals(f);
+    subscribe_printer_signals(f);
 
     cpdbActivateBackends(f); 
     
@@ -328,7 +328,7 @@ static void async_connect_cb (GObject *source_object, GAsyncResult *res, gpointe
     }
 
     logdebug("Acquired bus connection\n");
-    cpdbSubscribePrinterSignals(f);
+    subscribe_printer_signals(f);
     cpdbActivateBackendsAsync(f, a->caller_cb, a->user_data);
     g_free(a);
 }
@@ -406,7 +406,7 @@ void cpdbDisconnectFromDBus(cpdb_frontend_obj_t *f)
 /* Ingest a "a(v)" printer list into the frontend and drop printers of this
  * backend that are no longer reported. Shared by the synchronous and
  * asynchronous refresh paths so both behave identically. */
-static void cpdbIngestPrinterList(cpdb_frontend_obj_t *f, GVariant *printers)
+static void ingest_printer_list(cpdb_frontend_obj_t *f, GVariant *printers)
 {
     GVariantIter iter;
     GVariant *printer;
@@ -429,7 +429,7 @@ static void cpdbIngestPrinterList(cpdb_frontend_obj_t *f, GVariant *printers)
     }
 }
 
-static void cpdbRemoveStalePrinters(cpdb_frontend_obj_t *f,
+static void remove_stale_printers(cpdb_frontend_obj_t *f,
                                    const char *backend,
                                    GVariant *printers)
 {
@@ -490,7 +490,7 @@ static void fetchPrinterListFromBackend(cpdb_frontend_obj_t *f, const char *back
         return;
     }
     logdebug("Fetched %d printers from backend %s\n", num_printers, backend);
-    cpdbIngestPrinterList(f, printers);
+    ingest_printer_list(f, printers);
     g_variant_unref(printers);
 }
 
@@ -516,8 +516,8 @@ bool cpdbRefreshPrinterList(cpdb_frontend_obj_t *f, const char *backend)
         return false; 
     } 
     logdebug("Fetched %d printers from backend %s\n", num_printers, backend);
-    cpdbIngestPrinterList(f, printers);
-    cpdbRemoveStalePrinters(f, backend, printers);
+    ingest_printer_list(f, printers);
+    remove_stale_printers(f, backend, printers);
     g_variant_unref(printers);
     return true;
 }
@@ -553,8 +553,8 @@ static void async_refresh_printers_cb (PrintBackend *proxy,
     else
     {
         logdebug("Fetched %d printers from backend %s\n", num_printers, r->backend);
-        cpdbIngestPrinterList(f, printers);
-        cpdbRemoveStalePrinters(f, r->backend, printers);
+        ingest_printer_list(f, printers);
+        remove_stale_printers(f, r->backend, printers);
         g_variant_unref(printers);
     }
 
@@ -1008,7 +1008,7 @@ static void async_activate_printers_cb (PrintBackend *proxy,
     {
         logdebug("Fetched %d printers from backend %s\n",
                  num_printers, b->backend_suffix);
-        cpdbIngestPrinterList(a->f, printers);
+        ingest_printer_list(a->f, printers);
         g_variant_unref(printers);
     }
 
@@ -1303,7 +1303,7 @@ static void async_show_cb(PrintBackend *proxy, GAsyncResult *res, gpointer user_
     async_show_maybe_finish(a);
 }
 
-static void cpdbShowPrintersAsync(cpdb_frontend_obj_t *f,
+static void show_printers_async(cpdb_frontend_obj_t *f,
                                   gboolean remote,
                                   gboolean visible,
                                   cpdb_async_frontend_callback caller_cb,
@@ -1357,7 +1357,7 @@ void cpdbHideRemotePrintersAsync(cpdb_frontend_obj_t *f,
                                  void *user_data)
 {
     loginfo("Hiding remote printers\n");
-    cpdbShowPrintersAsync(f, TRUE, FALSE, caller_cb, user_data);
+    show_printers_async(f, TRUE, FALSE, caller_cb, user_data);
 }
 
 void cpdbUnhideRemotePrintersAsync(cpdb_frontend_obj_t *f,
@@ -1365,7 +1365,7 @@ void cpdbUnhideRemotePrintersAsync(cpdb_frontend_obj_t *f,
                                    void *user_data)
 {
     loginfo("Unhiding remote printers\n");
-    cpdbShowPrintersAsync(f, TRUE, TRUE, caller_cb, user_data);
+    show_printers_async(f, TRUE, TRUE, caller_cb, user_data);
 }
 
 void cpdbHideTemporaryPrintersAsync(cpdb_frontend_obj_t *f,
@@ -1373,7 +1373,7 @@ void cpdbHideTemporaryPrintersAsync(cpdb_frontend_obj_t *f,
                                     void *user_data)
 {
     loginfo("Hiding temporary printers\n");
-    cpdbShowPrintersAsync(f, FALSE, FALSE, caller_cb, user_data);
+    show_printers_async(f, FALSE, FALSE, caller_cb, user_data);
 }
 
 void cpdbUnhideTemporaryPrintersAsync(cpdb_frontend_obj_t *f,
@@ -1381,7 +1381,7 @@ void cpdbUnhideTemporaryPrintersAsync(cpdb_frontend_obj_t *f,
                                       void *user_data)
 {
     loginfo("Unhiding temporary printers\n");
-    cpdbShowPrintersAsync(f, FALSE, TRUE, caller_cb, user_data);
+    show_printers_async(f, FALSE, TRUE, caller_cb, user_data);
 }
 
 cpdb_printer_obj_t *cpdbFindPrinterObj(cpdb_frontend_obj_t *f,
@@ -1912,7 +1912,7 @@ cpdb_options_t *cpdbGetAllOptions(cpdb_printer_obj_t *p)
     loginfo("Obtained %d options and %d media for %s %s\n",
             num_options, num_media, p->id, p->backend_name);
     p->options = cpdbGetNewOptions();
-    cpdbUnpackOptions(num_options, var, num_media, media_var, p->options);
+    unpack_options(num_options, var, num_media, media_var, p->options);
     return p->options;
 }
 
@@ -1964,7 +1964,7 @@ cpdb_capabilities_t *cpdbGetAllCapabilities(cpdb_printer_obj_t *p,
     loginfo("Obtained %d capabilities and %d media for %s %s\n",
             num_capabilities, num_media, p->id, p->backend_name);
     cpdb_capabilities_t *caps = cpdbGetNewCapabilities();
-    cpdbUnpackCapabilities(num_capabilities, var, num_media, media_var, caps);
+    unpack_capabilities(num_capabilities, var, num_media, media_var, caps);
 
     /*
      * 3-way merge (locale / base language / English) with per-field
@@ -1975,14 +1975,14 @@ cpdb_capabilities_t *cpdbGetAllCapabilities(cpdb_printer_obj_t *p,
      */
     cpdb_capabilities_t *base_caps = NULL;
     cpdb_capabilities_t *en_caps = NULL;
-    char *base_lang = cpdbLangBase(lang);
+    char *base_lang = lang_base(lang);
 
     if (strcmp(lang, CPDB_FALLBACK_LOCALE) != 0)
     {
         if (base_lang != NULL)
-            base_caps = cpdbFetchCapabilities(p, base_lang);
+            base_caps = fetch_capabilities(p, base_lang);
         if (base_lang == NULL || strcmp(base_lang, CPDB_FALLBACK_LOCALE) != 0)
-            en_caps = cpdbFetchCapabilities(p, CPDB_FALLBACK_LOCALE);
+            en_caps = fetch_capabilities(p, CPDB_FALLBACK_LOCALE);
     }
 
     cpdbMergeTranslationTiers(caps, base_caps, en_caps);
@@ -2016,7 +2016,7 @@ cpdb_capabilities_t *cpdbGetAllCapabilities(cpdb_printer_obj_t *p,
     return caps;
 }
 
-static cpdb_capabilities_t *cpdbFetchCapabilities(cpdb_printer_obj_t *p,
+static cpdb_capabilities_t *fetch_capabilities(cpdb_printer_obj_t *p,
                                                   const char *locale)
 {
     GError *error = NULL;
@@ -2041,7 +2041,7 @@ static cpdb_capabilities_t *cpdbFetchCapabilities(cpdb_printer_obj_t *p,
         return NULL;
     }
     caps = cpdbGetNewCapabilities();
-    cpdbUnpackCapabilities(num_capabilities, var, num_media, media_var, caps);
+    unpack_capabilities(num_capabilities, var, num_media, media_var, caps);
     return caps;
 }
 
@@ -2193,7 +2193,7 @@ char *cpdbGetCurrent(cpdb_printer_obj_t *p,
     return cpdbGetDefault(p, name);
 }
 
-static void cpdbDebugPrintSettings(cpdb_settings_t *s)
+static void debug_print_settings(cpdb_settings_t *s)
 {
     gpointer key, value;
     GHashTableIter iter;
@@ -2290,7 +2290,7 @@ int cpdbPrintFD(cpdb_printer_obj_t *p,
     GUnixFDList *fd_list = NULL;
     GVariant    *out_params;
 
-    cpdbDebugPrintSettings(p->settings);
+    debug_print_settings(p->settings);
 
     out_params = g_dbus_proxy_call_with_unix_fd_list_sync(
                      G_DBUS_PROXY(p->backend_proxy),
@@ -2424,7 +2424,7 @@ char *cpdbPrintSocket(cpdb_printer_obj_t *p, char **jobid, const char *title)
 {
     char *socket;
     GError *error = NULL;   
-    cpdbDebugPrintSettings(p->settings);
+    debug_print_settings(p->settings);
     print_backend_call_print_socket_sync(p->backend_proxy,
                                        p->id,
                                        p->settings->count,
@@ -2583,7 +2583,7 @@ void cpdbPrintSocketAsync(cpdb_printer_obj_t *p,
     a->user_data = user_data;
     a->title = g_strdup(title);
 
-    cpdbDebugPrintSettings(p->settings);
+    debug_print_settings(p->settings);
     print_backend_call_print_socket(p->backend_proxy,
                                     p->id,
                                     p->settings->count,
@@ -2700,7 +2700,7 @@ void cpdbPrintFDAsync(cpdb_printer_obj_t *p,
     a->user_data = user_data;
     a->title = g_strdup(title);
 
-    cpdbDebugPrintSettings(p->settings);
+    debug_print_settings(p->settings);
     g_dbus_proxy_call_with_unix_fd_list(G_DBUS_PROXY(p->backend_proxy),
                                        "printFd",
                                        g_variant_new("(si@a(ss)s)",
@@ -3126,7 +3126,7 @@ failed:
     return NULL;
 }
 
-static char *cpdbLangBase(const char *locale)
+static char *lang_base(const char *locale)
 {
     if (locale == NULL || *locale == '\0')
         return NULL;
@@ -3145,7 +3145,7 @@ static gboolean cpdbTrUsable(const char *translation,
             && strcmp(translation, raw_name) != 0);
 }
 
-static char *cpdbTrFetchOption(cpdb_printer_obj_t *p,
+static char *tr_fetch_option(cpdb_printer_obj_t *p,
                                const char *option_name,
                                const char *unused,
                                const char *locale)
@@ -3176,7 +3176,7 @@ static char *cpdbTrFetchOption(cpdb_printer_obj_t *p,
     return translation;
 }
 
-static char *cpdbTrFetchChoice(cpdb_printer_obj_t *p,
+static char *tr_fetch_choice(cpdb_printer_obj_t *p,
                                const char *choice_name,
                                const char *option_name,
                                const char *locale)
@@ -3207,7 +3207,7 @@ static char *cpdbTrFetchChoice(cpdb_printer_obj_t *p,
     return translation;
 }
 
-static char *cpdbTrFetchGroup(cpdb_printer_obj_t *p,
+static char *tr_fetch_group(cpdb_printer_obj_t *p,
                               const char *group_name,
                               const char *unused,
                               const char *locale)
@@ -3239,12 +3239,12 @@ static char *cpdbTrFetchGroup(cpdb_printer_obj_t *p,
 }
 
 /*
- * 'cpdbTrLadder()' - Resolve a translation following the quality ladder:
+ * 'tr_ladder()' - Resolve a translation following the quality ladder:
  * exact locale -> base language -> English -> none.
  *
  * cache_key is consumed (freed) by this function.
  */
-static char *cpdbTrLadder(cpdb_printer_obj_t *p,
+static char *tr_ladder(cpdb_printer_obj_t *p,
                           const char *raw_name,
                           const char *locale,
                           char *cache_key,
@@ -3298,7 +3298,7 @@ static char *cpdbTrLadder(cpdb_printer_obj_t *p,
     translation = NULL;
 
     /* Base language, only when the locale has a region */
-    if ((base = cpdbLangBase(locale)) != NULL)
+    if ((base = lang_base(locale)) != NULL)
     {
         translation = fetch(p, raw_name, extra, base);
         if (cpdbTrUsable(translation, raw_name))
@@ -3362,8 +3362,8 @@ char *cpdbGetOptionTranslationWithQuality(cpdb_printer_obj_t *p,
     }
 
     cache_key = cpdbConcatSep(CPDB_OPT_PREFIX, option_name);
-    return cpdbTrLadder(p, option_name, locale, cache_key, NULL,
-                        cpdbTrFetchOption, quality);
+    return tr_ladder(p, option_name, locale, cache_key, NULL,
+                        tr_fetch_option, quality);
 }
 
 char *cpdbGetChoiceTranslation(cpdb_printer_obj_t *p,
@@ -3396,8 +3396,8 @@ char *cpdbGetChoiceTranslationWithQuality(cpdb_printer_obj_t *p,
     name_key = cpdbConcatSep(CPDB_OPT_PREFIX, option_name);
     cache_key = cpdbConcatSep(name_key, choice_name);
     free(name_key);
-    return cpdbTrLadder(p, choice_name, locale, cache_key, option_name,
-                        cpdbTrFetchChoice, quality);
+    return tr_ladder(p, choice_name, locale, cache_key, option_name,
+                        tr_fetch_choice, quality);
 }
 
 char *cpdbGetGroupTranslation(cpdb_printer_obj_t *p,
@@ -3425,8 +3425,8 @@ char *cpdbGetGroupTranslationWithQuality(cpdb_printer_obj_t *p,
     }
 
     cache_key = cpdbConcatSep(CPDB_GRP_PREFIX, group_name);
-    return cpdbTrLadder(p, group_name, locale, cache_key, NULL,
-                        cpdbTrFetchGroup, quality);
+    return tr_ladder(p, group_name, locale, cache_key, NULL,
+                        tr_fetch_group, quality);
 }
 
 typedef gboolean (*cpdb_async_tr_finish_t)(PrintBackend *, gchar **,
@@ -3645,7 +3645,7 @@ void cpdbGetOptionTranslationAsync(cpdb_printer_obj_t *p,
     a->finish = async_tr_finish_option;
     a->raw_name = g_strdup(option_name);
     a->locale = g_strdup(locale);
-    a->base = cpdbLangBase(locale);
+    a->base = lang_base(locale);
     async_tr_next(a);
 }
 
@@ -3694,7 +3694,7 @@ void cpdbGetChoiceTranslationAsync(cpdb_printer_obj_t *p,
     a->raw_name = g_strdup(choice_name);
     a->extra = g_strdup(option_name);
     a->locale = g_strdup(locale);
-    a->base = cpdbLangBase(locale);
+    a->base = lang_base(locale);
     async_tr_next(a);
 }
 
@@ -3738,7 +3738,7 @@ void cpdbGetGroupTranslationAsync(cpdb_printer_obj_t *p,
     a->finish = async_tr_finish_group;
     a->raw_name = g_strdup(group_name);
     a->locale = g_strdup(locale);
-    a->base = cpdbLangBase(locale);
+    a->base = lang_base(locale);
     async_tr_next(a);
 }
 
@@ -3773,7 +3773,7 @@ void cpdbGetAllTranslations(cpdb_printer_obj_t *p,
 
     cpdbDeleteTranslations(p);
     p->locale = g_strdup(locale);
-    p->translations = cpdbUnpackTranslations(translations);
+    p->translations = unpack_translations(translations);
 
     if (strcmp(locale, CPDB_FALLBACK_LOCALE) != 0)
     {
@@ -3787,7 +3787,7 @@ void cpdbGetAllTranslations(cpdb_printer_obj_t *p,
                                                      &en_error);
         if (!en_error && en_variant)
         {
-            GHashTable *en_table = cpdbUnpackTranslations(en_variant);
+            GHashTable *en_table = unpack_translations(en_variant);
             GHashTableIter iter;
             gpointer key, value;
             g_hash_table_iter_init(&iter, p->translations);
@@ -3969,7 +3969,7 @@ void acquire_details_cb(PrintBackend *proxy,
     {
         loginfo("Acquired %d options and %d media for %s %s\n",
                 num_options, num_media, p->id, p->backend_name);
-        cpdbUnpackOptions(num_options, var, num_media, media_var, p->options);
+        unpack_options(num_options, var, num_media, media_var, p->options);
         if (caller_cb)
             caller_cb(p, TRUE, a->user_data);
     }
@@ -4038,7 +4038,7 @@ static void acquire_translations_cb(PrintBackend *proxy,
     {
         cpdbDeleteTranslations(p);
         p->locale = g_strdup(a->locale);
-        p->translations = cpdbUnpackTranslations(translations);
+        p->translations = unpack_translations(translations);
         a->caller_cb(p, TRUE, a->user_data);
     }
 
@@ -4474,7 +4474,7 @@ static cpdb_capabilities_t *options_to_capabilities(cpdb_options_t *opts)
  * ________________________________utility functions__________________________
  */
 
-void cpdbUnpackOptions(int num_options,
+void unpack_options(int num_options,
                        GVariant *opts_var,
                        int num_media,
                        GVariant *media_var,
@@ -4582,7 +4582,7 @@ void cpdbUnpackOptions(int num_options,
     g_variant_iter_free(iter);
 }
 
-void cpdbUnpackCapabilities(int num_capabilities,
+void unpack_capabilities(int num_capabilities,
                            GVariant *caps_var,
                            int num_media,
                            GVariant *media_var,
@@ -4711,7 +4711,7 @@ void cpdbUnpackCapabilities(int num_capabilities,
     g_variant_iter_free(iter);
 }
 
-static GHashTable *cpdbUnpackTranslations (GVariant *variant)
+static GHashTable *unpack_translations (GVariant *variant)
 {
     GVariantIter iter;
     gchar *key, *value;

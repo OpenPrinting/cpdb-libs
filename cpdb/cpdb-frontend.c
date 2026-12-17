@@ -4,6 +4,7 @@
 #include <sys/un.h>
 #include <stdbool.h>
 #include <gio/gunixfdlist.h>
+#include <gio/gunixoutputstream.h>
 
 #define CPDB_FALLBACK_LOCALE "en"
 
@@ -2458,6 +2459,440 @@ char *cpdbPrintSocket(cpdb_printer_obj_t *p, char **jobid, const char *title)
     return socket;
 }
 
+typedef struct
+{
+    cpdb_printer_obj_t *p;
+    cpdb_async_print_callback caller_cb;
+    void *user_data;
+    char *title;
+    gboolean connect_socket;
+} cpdb_async_print_obj_t;
+
+static int async_print_connect_socket(const char *socket_path)
+{
+    int sfd;
+    struct sockaddr_un server_addr;
+
+    sfd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sfd == -1)
+    {
+        logerror("cpdbPrintFDAsync: socket() failed: %s\n", strerror(errno));
+        return -1;
+    }
+
+    memset(&server_addr, 0, sizeof(server_addr));
+    server_addr.sun_family = AF_UNIX;
+    strncpy(server_addr.sun_path, socket_path, sizeof(server_addr.sun_path) - 1);
+
+    if (connect(sfd, (struct sockaddr *) &server_addr, sizeof(server_addr)) == -1)
+    {
+        logerror("cpdbPrintFDAsync: connect() failed on path=%s: %s\n",
+                 socket_path, strerror(errno));
+        close(sfd);
+        return -1;
+    }
+
+    return sfd;
+}
+
+static void async_print_finish(cpdb_async_print_obj_t *a,
+                               int fd, const char *jobid, const char *socket)
+{
+    if (a->caller_cb)
+        a->caller_cb(a->p, fd, jobid, socket, a->user_data);
+    g_free(a->title);
+    g_free(a);
+}
+
+static void async_print_socket_cb(PrintBackend *proxy,
+                                  GAsyncResult *res,
+                                  gpointer user_data)
+{
+    cpdb_async_print_obj_t *a = user_data;
+    GError *error = NULL;
+    char *jobid = NULL, *socket = NULL;
+    int fd = -1;
+    gboolean ok;
+
+    ok = print_backend_call_print_socket_finish(proxy, &jobid, &socket, res, &error);
+    if (!ok)
+    {
+        logerror("Error opening socket on %s %s : %s\n",
+                 a->p->id, a->p->backend_name,
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+    }
+    else if (jobid == NULL || *jobid == '\0')
+    {
+        logerror("Error while trying to create a job on %s %s: Couldn't create a job\n",
+                 a->p->id, a->p->backend_name);
+        ok = FALSE;
+    }
+    else if (socket == NULL || *socket == '\0')
+    {
+        logerror("Error opening socket on %s %s: Couldn't create a socket\n",
+                 a->p->id, a->p->backend_name);
+        ok = FALSE;
+    }
+
+    if (!ok)
+    {
+        g_free(jobid);
+        g_free(socket);
+        jobid = NULL;
+        socket = NULL;
+    }
+    else
+    {
+        loginfo("Socket opened for printing job %s on %s %s successfully: %s\n",
+                jobid, a->p->id, a->p->backend_name, socket);
+        cpdbSaveSettingsToDisk(a->p->settings);
+        if (a->connect_socket)
+        {
+            fd = async_print_connect_socket(socket);
+            if (fd == -1)
+                logwarn("Could not connect to printing socket %s\n", socket);
+        }
+    }
+
+    /* Always report completion: a caller waiting on the callback must never
+     * hang because the backend returned an error. */
+    async_print_finish(a, fd, jobid, socket);
+    g_free(jobid);
+    g_free(socket);
+}
+
+void cpdbPrintSocketAsync(cpdb_printer_obj_t *p,
+                          const char *title,
+                          cpdb_async_print_callback caller_cb,
+                          void *user_data)
+{
+    cpdb_async_print_obj_t *a;
+
+    if (p == NULL || p->backend_proxy == NULL || title == NULL)
+    {
+        logwarn("Invalid parameters: cpdbPrintSocketAsync()\n");
+        if (caller_cb)
+            caller_cb(p, -1, NULL, NULL, user_data);
+        return;
+    }
+
+    a = g_new0(cpdb_async_print_obj_t, 1);
+    a->p = p;
+    a->caller_cb = caller_cb;
+    a->user_data = user_data;
+    a->title = g_strdup(title);
+
+    cpdbDebugPrintSettings(p->settings);
+    print_backend_call_print_socket(p->backend_proxy,
+                                    p->id,
+                                    p->settings->count,
+                                    cpdbSerializeToGVariant(p->settings),
+                                    title,
+                                    NULL,
+                                    (GAsyncReadyCallback) async_print_socket_cb,
+                                    a);
+}
+
+static void async_print_fd_cb(GObject *source,
+                              GAsyncResult *res,
+                              gpointer user_data)
+{
+    cpdb_async_print_obj_t *a = user_data;
+    GUnixFDList *fd_list = NULL;
+    GVariant *out_params;
+    GError *error = NULL;
+    char *jobid = NULL;
+    gint fd_index = 0;
+    int fd = -1;
+
+    out_params = g_dbus_proxy_call_with_unix_fd_list_finish(G_DBUS_PROXY(source),
+                                                           &fd_list,
+                                                           res,
+                                                           &error);
+    if (out_params == NULL)
+    {
+        if (g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD))
+        {
+            loginfo("cpdbPrintFDAsync: backend %s does not support printFd "
+                    "(%s) - falling back to printSocket\n",
+                    a->p->backend_name, error->message);
+            g_clear_error(&error);
+            if (fd_list)
+                g_object_unref(fd_list);
+            a->connect_socket = TRUE;
+            print_backend_call_print_socket(a->p->backend_proxy,
+                                            a->p->id,
+                                            a->p->settings->count,
+                                            cpdbSerializeToGVariant(a->p->settings),
+                                            a->title,
+                                            NULL,
+                                            (GAsyncReadyCallback) async_print_socket_cb,
+                                            a);
+            return;
+        }
+
+        logerror("cpdbPrintFDAsync: printFd failed on %s %s: %s\n",
+                 a->p->id, a->p->backend_name,
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+        if (fd_list)
+            g_object_unref(fd_list);
+        async_print_finish(a, -1, NULL, NULL);
+        return;
+    }
+
+    g_variant_get(out_params, "(sh)", &jobid, &fd_index);
+    g_variant_unref(out_params);
+
+    if (jobid == NULL || *jobid == '\0' || fd_list == NULL)
+    {
+        logerror("cpdbPrintFDAsync: printFd returned an empty job ID or no fd list "
+                 "on %s %s\n", a->p->id, a->p->backend_name);
+        g_free(jobid);
+        if (fd_list)
+            g_object_unref(fd_list);
+        async_print_finish(a, -1, NULL, NULL);
+        return;
+    }
+
+    GError *fd_error = NULL;
+    fd = g_unix_fd_list_get(fd_list, fd_index, &fd_error);
+    g_object_unref(fd_list);
+
+    if (fd == -1)
+    {
+        logerror("cpdbPrintFDAsync: failed to extract fd on %s %s: %s\n",
+                 a->p->id, a->p->backend_name,
+                 fd_error ? fd_error->message : "unknown error");
+        if (fd_error)
+            g_error_free(fd_error);
+        g_free(jobid);
+        async_print_finish(a, -1, NULL, NULL);
+        return;
+    }
+
+    loginfo("cpdbPrintFDAsync: FD path - job %s on %s %s fd=%d\n",
+            jobid, a->p->id, a->p->backend_name, fd);
+    cpdbSaveSettingsToDisk(a->p->settings);
+    async_print_finish(a, fd, jobid, NULL);
+    g_free(jobid);
+}
+
+void cpdbPrintFDAsync(cpdb_printer_obj_t *p,
+                      const char *title,
+                      cpdb_async_print_callback caller_cb,
+                      void *user_data)
+{
+    cpdb_async_print_obj_t *a;
+
+    if (p == NULL || p->backend_proxy == NULL || title == NULL)
+    {
+        logwarn("Invalid parameters: cpdbPrintFDAsync()\n");
+        if (caller_cb)
+            caller_cb(p, -1, NULL, NULL, user_data);
+        return;
+    }
+
+    a = g_new0(cpdb_async_print_obj_t, 1);
+    a->p = p;
+    a->caller_cb = caller_cb;
+    a->user_data = user_data;
+    a->title = g_strdup(title);
+
+    cpdbDebugPrintSettings(p->settings);
+    g_dbus_proxy_call_with_unix_fd_list(G_DBUS_PROXY(p->backend_proxy),
+                                       "printFd",
+                                       g_variant_new("(si@a(ss)s)",
+                                                     p->id,
+                                                     p->settings->count,
+                                                     cpdbSerializeToGVariant(p->settings),
+                                                     title),
+                                       G_DBUS_CALL_FLAGS_NONE,
+                                       -1,
+                                       NULL,
+                                       NULL,
+                                       async_print_fd_cb,
+                                       a);
+}
+
+typedef struct
+{
+    cpdb_printer_obj_t *p;
+    cpdb_async_string_callback caller_cb;
+    void *user_data;
+    GInputStream *in;
+    GOutputStream *out;
+    char *jobid;
+    char *socket_path;
+    char buffer[1024];
+} cpdb_async_print_file_obj_t;
+
+static void print_file_finish(cpdb_async_print_file_obj_t *fa, gboolean status)
+{
+    if (fa->in)
+        g_object_unref(fa->in);
+    if (fa->out)
+        g_object_unref(fa->out);
+    if (fa->socket_path)
+    {
+        unlink(fa->socket_path);
+        g_free(fa->socket_path);
+    }
+    if (fa->caller_cb)
+        fa->caller_cb(fa->p, status, status ? fa->jobid : NULL, fa->user_data);
+    g_free(fa->jobid);
+    g_free(fa);
+}
+
+static void print_file_write_next(cpdb_async_print_file_obj_t *fa);
+
+static void print_file_write_cb(GObject *source,
+                                GAsyncResult *res,
+                                gpointer user_data)
+{
+    cpdb_async_print_file_obj_t *fa = user_data;
+    GError *error = NULL;
+    gsize written;
+
+    /* write_all guarantees the whole chunk is written (or fails); a plain
+     * write on a SOCK_STREAM socket can short-write and silently truncate
+     * the job. */
+    if (!g_output_stream_write_all_finish(G_OUTPUT_STREAM(source), res,
+                                           &written, &error))
+    {
+        logerror("Error sending print data on %s %s: %s\n",
+                 fa->p->id, fa->p->backend_name,
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+        print_file_finish(fa, FALSE);
+        return;
+    }
+
+    (void) written;
+    print_file_write_next(fa);
+}
+
+static void print_file_write_next(cpdb_async_print_file_obj_t *fa)
+{
+    GError *error = NULL;
+    gssize n;
+
+    n = g_input_stream_read(fa->in, fa->buffer, sizeof(fa->buffer), NULL, &error);
+    if (n < 0)
+    {
+        logerror("Error reading print data for %s %s: %s\n",
+                 fa->p->id, fa->p->backend_name,
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+        print_file_finish(fa, FALSE);
+        return;
+    }
+    if (n == 0)
+    {
+        print_file_finish(fa, TRUE);
+        return;
+    }
+
+    g_output_stream_write_all_async(fa->out, fa->buffer, n, G_PRIORITY_DEFAULT,
+                                    NULL, print_file_write_cb, fa);
+}
+
+static void print_file_fd_cb(cpdb_printer_obj_t *p,
+                             int fd,
+                             const char *jobid,
+                             const char *socket_path,
+                             void *user_data)
+{
+    cpdb_async_print_file_obj_t *fa = user_data;
+
+    if (fd < 0)
+    {
+        if (socket_path)
+            unlink(socket_path);
+        print_file_finish(fa, FALSE);
+        return;
+    }
+
+    fa->jobid = g_strdup(jobid);
+    fa->socket_path = g_strdup(socket_path);
+    fa->out = g_unix_output_stream_new(fd, TRUE);
+
+    print_file_write_next(fa);
+}
+
+static void print_file_async(cpdb_printer_obj_t *p,
+                             const char *file_path,
+                             const char *title,
+                             cpdb_async_string_callback caller_cb,
+                             void *user_data)
+{
+    GFile *file;
+    GError *error = NULL;
+    GInputStream *in;
+    cpdb_async_print_file_obj_t *fa;
+
+    file = g_file_new_for_path(file_path);
+    in = (GInputStream *) g_file_read(file, NULL, &error);
+    g_object_unref(file);
+
+    if (in == NULL)
+    {
+        logerror("Error opening file %s on %s %s: %s\n",
+                 file_path, p->id, p->backend_name,
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+        if (caller_cb)
+            caller_cb(p, FALSE, NULL, user_data);
+        return;
+    }
+
+    fa = g_new0(cpdb_async_print_file_obj_t, 1);
+    fa->p = p;
+    fa->caller_cb = caller_cb;
+    fa->user_data = user_data;
+    fa->in = in;
+
+    cpdbPrintFDAsync(p, title, print_file_fd_cb, fa);
+}
+
+void cpdbPrintFileAsync(cpdb_printer_obj_t *p,
+                        const char *file_path,
+                        cpdb_async_string_callback caller_cb,
+                        void *user_data)
+{
+    char *title;
+
+    if (p == NULL || file_path == NULL)
+    {
+        logwarn("Invalid parameters: cpdbPrintFileAsync()\n");
+        if (caller_cb)
+            caller_cb(p, FALSE, NULL, user_data);
+        return;
+    }
+
+    title = g_path_get_basename(file_path);
+    print_file_async(p, file_path, title, caller_cb, user_data);
+    g_free(title);
+}
+
+void cpdbPrintFileWithJobTitleAsync(cpdb_printer_obj_t *p,
+                                    const char *file_path,
+                                    const char *title,
+                                    cpdb_async_string_callback caller_cb,
+                                    void *user_data)
+{
+    if (p == NULL || file_path == NULL || title == NULL)
+    {
+        logwarn("Invalid parameters: cpdbPrintFileWithJobTitleAsync()\n");
+        if (caller_cb)
+            caller_cb(p, FALSE, NULL, user_data);
+        return;
+    }
+
+    print_file_async(p, file_path, title, caller_cb, user_data);
+}
+
 void cpdbAddSettingToPrinter(cpdb_printer_obj_t *p,
                              const char *name,
                              const char *val)
@@ -2992,6 +3427,319 @@ char *cpdbGetGroupTranslationWithQuality(cpdb_printer_obj_t *p,
     cache_key = cpdbConcatSep(CPDB_GRP_PREFIX, group_name);
     return cpdbTrLadder(p, group_name, locale, cache_key, NULL,
                         cpdbTrFetchGroup, quality);
+}
+
+typedef gboolean (*cpdb_async_tr_finish_t)(PrintBackend *, gchar **,
+                                           GAsyncResult *, GError **);
+typedef void (*cpdb_async_tr_call_t)(cpdb_printer_obj_t *, const char *,
+                                     const char *, const char *,
+                                     GAsyncReadyCallback, gpointer);
+
+typedef struct
+{
+    cpdb_printer_obj_t *p;
+    cpdb_async_string_callback caller_cb;
+    void *user_data;
+
+    cpdb_async_tr_call_t call;
+    cpdb_async_tr_finish_t finish;
+    char *raw_name;
+    char *extra;          /* option name, for choices */
+    char *locale;
+    char *base;
+    char *current_locale;
+    int stage;            /* 0: exact, 1: base language, 2: English, 3: none */
+} cpdb_async_tr_obj_t;
+
+static void async_tr_next(cpdb_async_tr_obj_t *a);
+
+static void async_tr_call_option(cpdb_printer_obj_t *p, const char *name,
+                                 const char *extra, const char *locale,
+                                 GAsyncReadyCallback cb, gpointer ud)
+{
+    (void) extra;
+    print_backend_call_get_option_translation(p->backend_proxy, p->id, name,
+                                              locale, NULL, cb, ud);
+}
+
+static void async_tr_call_choice(cpdb_printer_obj_t *p, const char *name,
+                                 const char *extra, const char *locale,
+                                 GAsyncReadyCallback cb, gpointer ud)
+{
+    print_backend_call_get_choice_translation(p->backend_proxy, p->id, extra,
+                                              name, locale, NULL, cb, ud);
+}
+
+static void async_tr_call_group(cpdb_printer_obj_t *p, const char *name,
+                                const char *extra, const char *locale,
+                                GAsyncReadyCallback cb, gpointer ud)
+{
+    (void) extra;
+    print_backend_call_get_group_translation(p->backend_proxy, p->id, name,
+                                             locale, NULL, cb, ud);
+}
+
+static gboolean async_tr_finish_option(PrintBackend *proxy, gchar **out,
+                                       GAsyncResult *res, GError **error)
+{
+    return print_backend_call_get_option_translation_finish(proxy, out, res, error);
+}
+
+static gboolean async_tr_finish_choice(PrintBackend *proxy, gchar **out,
+                                       GAsyncResult *res, GError **error)
+{
+    return print_backend_call_get_choice_translation_finish(proxy, out, res, error);
+}
+
+static gboolean async_tr_finish_group(PrintBackend *proxy, gchar **out,
+                                      GAsyncResult *res, GError **error)
+{
+    return print_backend_call_get_group_translation_finish(proxy, out, res, error);
+}
+
+static void async_tr_finish(cpdb_async_tr_obj_t *a, int status, const char *result)
+{
+    if (a->caller_cb)
+        a->caller_cb(a->p, status, result, a->user_data);
+
+    g_free(a->raw_name);
+    g_free(a->extra);
+    g_free(a->locale);
+    g_free(a->base);
+    g_free(a->current_locale);
+    g_free(a);
+}
+
+static void async_tr_fetch_cb(PrintBackend *proxy,
+                              GAsyncResult *res,
+                              gpointer user_data)
+{
+    cpdb_async_tr_obj_t *a = user_data;
+    GError *error = NULL;
+    char *translation = NULL;
+    gboolean ok = FALSE;
+
+    ok = a->finish(proxy, &translation, res, &error);
+
+    if (!ok)
+    {
+        logerror("Error getting translation for %s;locale=%s;printer=%s#%s; : %s\n",
+                 a->raw_name, a->current_locale,
+                 a->p->id, a->p->backend_name,
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+        g_free(translation);
+        translation = NULL;
+    }
+
+    if (cpdbTrUsable(translation, a->raw_name))
+    {
+        async_tr_finish(a, TRUE, translation);
+        g_free(translation);
+        return;
+    }
+
+    g_free(translation);
+    g_free(a->current_locale);
+    a->current_locale = NULL;
+    a->stage++;
+    async_tr_next(a);
+}
+
+static void async_tr_next(cpdb_async_tr_obj_t *a)
+{
+    switch (a->stage)
+    {
+    case 0:
+        a->current_locale = g_strdup(a->locale);
+        break;
+    case 1:
+        if (a->base == NULL)
+        {
+            a->stage++;
+            async_tr_next(a);
+            return;
+        }
+        a->current_locale = g_strdup(a->base);
+        break;
+    case 2:
+        if (strcmp(a->locale, CPDB_FALLBACK_LOCALE) == 0
+            || (a->base != NULL && strcmp(a->base, CPDB_FALLBACK_LOCALE) == 0))
+        {
+            a->stage++;
+            async_tr_next(a);
+            return;
+        }
+        a->current_locale = g_strdup(CPDB_FALLBACK_LOCALE);
+        break;
+    default:
+        /* No usable translation found anywhere: echo the raw name */
+        async_tr_finish(a, TRUE, a->raw_name);
+        return;
+    }
+
+    a->call(a->p, a->raw_name, a->extra, a->current_locale,
+            (GAsyncReadyCallback) async_tr_fetch_cb, a);
+}
+
+static gboolean async_tr_cached(cpdb_printer_obj_t *p,
+                                const char *raw_name,
+                                const char *locale,
+                                const char *cache_key,
+                                cpdb_async_string_callback caller_cb,
+                                void *user_data)
+{
+    const char *translation;
+
+    if (p->locale == NULL || strcmp(p->locale, locale) != 0)
+        return FALSE;
+
+    translation = g_hash_table_lookup(p->translations, cache_key);
+    if (translation == NULL)
+        return FALSE;
+
+    logdebug("Found translation=%s; for locale=%s;printer=%s#%s;\n",
+             translation, locale, p->id, p->backend_name);
+    if (caller_cb)
+        caller_cb(p, TRUE, translation, user_data);
+    return TRUE;
+}
+
+void cpdbGetOptionTranslationAsync(cpdb_printer_obj_t *p,
+                                   const char *option_name,
+                                   const char *locale,
+                                   cpdb_async_string_callback caller_cb,
+                                   void *user_data)
+{
+    char *cache_key;
+    cpdb_async_tr_obj_t *a;
+
+    if (p == NULL || option_name == NULL || locale == NULL)
+    {
+        logwarn("Invalid parameters: cpdbGetOptionTranslationAsync()\n");
+        if (caller_cb)
+            caller_cb(p, FALSE, NULL, user_data);
+        return;
+    }
+    if (p->backend_proxy == NULL)
+    {
+        logwarn("Invalid parameters: cpdbGetOptionTranslationAsync(): printer has no backend\n");
+        if (caller_cb)
+            caller_cb(p, FALSE, NULL, user_data);
+        return;
+    }
+
+    cache_key = cpdbConcatSep(CPDB_OPT_PREFIX, option_name);
+    if (async_tr_cached(p, option_name, locale, cache_key, caller_cb, user_data))
+    {
+        g_free(cache_key);
+        return;
+    }
+    g_free(cache_key);
+
+    a = g_new0(cpdb_async_tr_obj_t, 1);
+    a->p = p;
+    a->caller_cb = caller_cb;
+    a->user_data = user_data;
+    a->call = async_tr_call_option;
+    a->finish = async_tr_finish_option;
+    a->raw_name = g_strdup(option_name);
+    a->locale = g_strdup(locale);
+    a->base = cpdbLangBase(locale);
+    async_tr_next(a);
+}
+
+void cpdbGetChoiceTranslationAsync(cpdb_printer_obj_t *p,
+                                   const char *option_name,
+                                   const char *choice_name,
+                                   const char *locale,
+                                   cpdb_async_string_callback caller_cb,
+                                   void *user_data)
+{
+    char *name_key, *cache_key;
+    cpdb_async_tr_obj_t *a;
+
+    if (p == NULL || option_name == NULL || choice_name == NULL || locale == NULL)
+    {
+        logwarn("Invalid parameters: cpdbGetChoiceTranslationAsync()\n");
+        if (caller_cb)
+            caller_cb(p, FALSE, NULL, user_data);
+        return;
+    }
+    if (p->backend_proxy == NULL)
+    {
+        logwarn("Invalid parameters: cpdbGetChoiceTranslationAsync(): printer has no backend\n");
+        if (caller_cb)
+            caller_cb(p, FALSE, NULL, user_data);
+        return;
+    }
+
+
+    name_key = cpdbConcatSep(CPDB_OPT_PREFIX, option_name);
+    cache_key = cpdbConcatSep(name_key, choice_name);
+    g_free(name_key);
+    if (async_tr_cached(p, choice_name, locale, cache_key, caller_cb, user_data))
+    {
+        g_free(cache_key);
+        return;
+    }
+    g_free(cache_key);
+
+    a = g_new0(cpdb_async_tr_obj_t, 1);
+    a->p = p;
+    a->caller_cb = caller_cb;
+    a->user_data = user_data;
+    a->call = async_tr_call_choice;
+    a->finish = async_tr_finish_choice;
+    a->raw_name = g_strdup(choice_name);
+    a->extra = g_strdup(option_name);
+    a->locale = g_strdup(locale);
+    a->base = cpdbLangBase(locale);
+    async_tr_next(a);
+}
+
+void cpdbGetGroupTranslationAsync(cpdb_printer_obj_t *p,
+                                  const char *group_name,
+                                  const char *locale,
+                                  cpdb_async_string_callback caller_cb,
+                                  void *user_data)
+{
+    char *cache_key;
+    cpdb_async_tr_obj_t *a;
+
+    if (p == NULL || group_name == NULL || locale == NULL)
+    {
+        logwarn("Invalid parameters: cpdbGetGroupTranslationAsync()\n");
+        if (caller_cb)
+            caller_cb(p, FALSE, NULL, user_data);
+        return;
+    }
+    if (p->backend_proxy == NULL)
+    {
+        logwarn("Invalid parameters: cpdbGetGroupTranslationAsync(): printer has no backend\n");
+        if (caller_cb)
+            caller_cb(p, FALSE, NULL, user_data);
+        return;
+    }
+
+    cache_key = cpdbConcatSep(CPDB_GRP_PREFIX, group_name);
+    if (async_tr_cached(p, group_name, locale, cache_key, caller_cb, user_data))
+    {
+        g_free(cache_key);
+        return;
+    }
+    g_free(cache_key);
+
+    a = g_new0(cpdb_async_tr_obj_t, 1);
+    a->p = p;
+    a->caller_cb = caller_cb;
+    a->user_data = user_data;
+    a->call = async_tr_call_group;
+    a->finish = async_tr_finish_group;
+    a->raw_name = g_strdup(group_name);
+    a->locale = g_strdup(locale);
+    a->base = cpdbLangBase(locale);
+    async_tr_next(a);
 }
 
 void cpdbGetAllTranslations(cpdb_printer_obj_t *p,

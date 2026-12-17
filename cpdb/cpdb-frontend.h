@@ -83,6 +83,38 @@ typedef void (*cpdb_async_callback)(cpdb_printer_obj_t *printer_obj, int status,
 typedef void (*cpdb_async_frontend_callback)(cpdb_frontend_obj_t *frontend_obj, int status, void *user_data);
 
 /**
+ * Callback for async functions returning a string
+ *
+ * @param printer_obj       Printer object
+ * @param status            Success status
+ * @param result            Result string. It is owned by the library and only
+ *                          valid during the callback, copy it to keep it.
+ * @param user_data         User data
+ */
+typedef void (*cpdb_async_string_callback)(cpdb_printer_obj_t *printer_obj, int status, const char *result, void *user_data);
+
+/**
+ * Callback for async printing functions
+ *
+ * @param printer_obj       Printer object
+ * @param fd                File descriptor to write the print data to, or -1
+ *                          on error. The caller owns it and has to close it.
+ *                          cpdbPrintSocketAsync() has no fd to return and
+ *                          always passes -1; use job_id == NULL to detect an
+ *                          error for that function.
+ * @param job_id            Job ID. It is owned by the library and only valid
+ *                          during the callback, copy it to keep it. NULL on
+ *                          failure.
+ * @param socket_path       Socket path if the backend used the socket
+ *                          fallback, NULL otherwise. It is owned by the
+ *                          library and only valid during the callback.
+ *                          cpdbPrintFileAsync() unlinks it; callers of
+ *                          cpdbPrintFDAsync() must unlink() it themselves
+ *                          when non-NULL.
+ * @param user_data         User data
+ */
+typedef void (*cpdb_async_print_callback)(cpdb_printer_obj_t *printer_obj, int fd, const char *job_id, const char *socket_path, void *user_data);
+
 /*********************definitions ***************************/
 
 /**
@@ -697,6 +729,74 @@ int cpdbPrintFD(cpdb_printer_obj_t *p, char **jobid, const char *title, char **s
 char *cpdbPrintSocket(cpdb_printer_obj_t *p, char **jobid, const char *title);
 
 /**
+ * Asynchronously submit a file for printing, using the settings set previously.
+ *
+ * Non-blocking variant of cpdbPrintFile(). The callback receives the job ID
+ * as its result string.
+ *
+ * @param printer_obj       Printer object
+ * @param file_path         Path of file to print
+ * @param caller_cb         Callback invoked when the operation is finished
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbPrintFileAsync(cpdb_printer_obj_t *printer_obj,
+                        const char *file_path,
+                        cpdb_async_string_callback caller_cb,
+                        void *user_data);
+
+/**
+ * Asynchronously submit a file for printing with a job title.
+ *
+ * Non-blocking variant of cpdbPrintFileWithJobTitle().
+ *
+ * @param p                 Printer object
+ * @param file_path         Path of file to print
+ * @param title             Job title
+ * @param caller_cb         Callback invoked when the operation is finished
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbPrintFileWithJobTitleAsync(cpdb_printer_obj_t *p,
+                                    const char *file_path,
+                                    const char *title,
+                                    cpdb_async_string_callback caller_cb,
+                                    void *user_data);
+
+/**
+ * Asynchronously print using a file descriptor.
+ *
+ * Non-blocking variant of cpdbPrintFD(). The callback receives the open,
+ * writable file descriptor (or -1 on failure), the job ID and the socket
+ * path when the legacy socket fallback was used. The caller owns the file
+ * descriptor and has to close it after writing the print data. If
+ * socket_path is non-NULL, the caller has to unlink() it as well.
+ *
+ * @param p                 Printer object
+ * @param title             Job title
+ * @param caller_cb         Callback invoked when the operation is finished
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbPrintFDAsync(cpdb_printer_obj_t *p,
+                      const char *title,
+                      cpdb_async_print_callback caller_cb,
+                      void *user_data);
+
+/**
+ * Asynchronously print to a socket.
+ *
+ * Non-blocking variant of cpdbPrintSocket(). The callback receives the job ID
+ * and the socket path as its socket_path argument (fd is -1).
+ *
+ * @param p                 Printer object
+ * @param title             Job title
+ * @param caller_cb         Callback invoked when the operation is finished
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbPrintSocketAsync(cpdb_printer_obj_t *p,
+                          const char *title,
+                          cpdb_async_print_callback caller_cb,
+                          void *user_data);
+
+/**
  * Refresh the printer list for a specific backend.
  * 
  * @param f                Frontend instance
@@ -887,6 +987,61 @@ char *cpdbGetChoiceTranslationFromTable(cpdb_printer_obj_t *printer_obj, const c
  * @return                  Translated name
  */
 char *cpdbGetGroupTranslation(cpdb_printer_obj_t *printer_obj, const char *group_name, const char *lang);
+
+/**
+ * Asynchronously get the translation for an option provided by a printer.
+ *
+ * Non-blocking variant of cpdbGetOptionTranslation(), following the same
+ * locale fallback ladder.
+ *
+ * @param printer_obj       Printer object
+ * @param option_name       Option name
+ * @param lang              BCP47 language tag to be used for translation
+ * @param caller_cb         Callback invoked with the translated name
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbGetOptionTranslationAsync(cpdb_printer_obj_t *printer_obj,
+                                   const char *option_name,
+                                   const char *lang,
+                                   cpdb_async_string_callback caller_cb,
+                                   void *user_data);
+
+/**
+ * Asynchronously get the translation for an option value provided by a printer.
+ *
+ * Non-blocking variant of cpdbGetChoiceTranslation().
+ *
+ * @param printer_obj       Printer object
+ * @param option_name       Option name
+ * @param choice_name       Option value
+ * @param lang              BCP47 language tag to be used for translation
+ * @param caller_cb         Callback invoked with the translated value
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbGetChoiceTranslationAsync(cpdb_printer_obj_t *printer_obj,
+                                   const char *option_name,
+                                   const char *choice_name,
+                                   const char *lang,
+                                   cpdb_async_string_callback caller_cb,
+                                   void *user_data);
+
+/**
+ * Asynchronously get the translation for an option group provided by a printer.
+ *
+ * Non-blocking variant of cpdbGetGroupTranslation().
+ *
+ * @param printer_obj       Printer object
+ * @param group_name        Group name
+ * @param lang              BCP47 language tag to be used for translation
+ * @param caller_cb         Callback invoked with the translated name
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbGetGroupTranslationAsync(cpdb_printer_obj_t *printer_obj,
+                                  const char *group_name,
+                                  const char *lang,
+                                  cpdb_async_string_callback caller_cb,
+                                  void *user_data);
+
 
 /**
  * Get the translation for an option name provided by a printer, following

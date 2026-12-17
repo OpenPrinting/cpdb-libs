@@ -176,9 +176,15 @@ void cpdbOnPrinterRemoved(GDBusConnection *connection,
     g_variant_get(parameters, "(ss)", &printer_id, &backend_name);
     cpdb_printer_obj_t *p = cpdbRemovePrinter(f, printer_id, backend_name);
     if (p == NULL)
+    {
+        g_free(printer_id);
+        g_free(backend_name);
         return;
+    }
     f->printer_cb(f, p, CPDB_CHANGE_PRINTER_REMOVED);
     cpdbDeletePrinterObj(p);
+    g_free(printer_id);
+    g_free(backend_name);
 }
 
 void cpdbOnPrinterStateChanged(GDBusConnection *connection,
@@ -197,12 +203,20 @@ void cpdbOnPrinterStateChanged(GDBusConnection *connection,
                     &printer_is_accepting_jobs, &backend_name);
     cpdb_printer_obj_t *p = cpdbFindPrinterObj(f, printer_id, backend_name);
     if (p == NULL)
+    {
+        g_free(printer_id);
+        g_free(printer_state);
+        g_free(backend_name);
         return;
+    }
     if (p->state)
         free(p->state);
     p->state = g_strdup(printer_state);
     p->accepting_jobs = printer_is_accepting_jobs;
     f->printer_cb(f, p, CPDB_CHANGE_PRINTER_STATE_CHANGED);
+    g_free(printer_id);
+    g_free(printer_state);
+    g_free(backend_name);
 }
 
 GDBusConnection *cpdbGetDbusConnection()
@@ -317,6 +331,68 @@ void cpdbDisconnectFromDBus(cpdb_frontend_obj_t *f)
     g_clear_object(&f->connection);
 }
 
+static void cpdbIngestPrinterList(cpdb_frontend_obj_t *f, GVariant *printers)
+{
+    GVariantIter iter;
+    GVariant *printer;
+    cpdb_printer_obj_t *p;
+
+    g_variant_iter_init(&iter, printers);
+    while (g_variant_iter_loop(&iter, "(v)", &printer))
+    {
+        p = cpdbGetNewPrinterObj();
+        cpdbFillBasicOptions(p, printer);
+        if (f->last_saved_settings != NULL)
+            cpdbCopySettings(f->last_saved_settings, p->settings);
+        if (!cpdbAddPrinter(f, p))
+        {
+            logerror("Couldn't add printer %s %s\n",
+                     p->id ? p->id : "(unknown)",
+                     p->backend_name ? p->backend_name : "(unknown)");
+            cpdbDeletePrinterObj(p);
+        }
+    }
+}
+
+static void cpdbRemoveStalePrinters(cpdb_frontend_obj_t *f,
+                                   const char *backend,
+                                   GVariant *printers)
+{
+    GHashTable *reported;
+    GHashTableIter iterator;
+    GVariantIter vari;
+    GVariant *printer;
+    gpointer key, value;
+
+    reported = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    g_variant_iter_init(&vari, printers);
+    while (g_variant_iter_loop(&vari, "(v)", &printer))
+    {
+        GVariant *tuple = g_variant_get_variant(printer);
+        const char *name = NULL;
+
+        g_variant_get_child(tuple, 1, "&s", &name);
+        if (name != NULL)
+            g_hash_table_add(reported, g_strdup(name));
+        g_variant_unref(tuple);
+    }
+
+    g_hash_table_iter_init(&iterator, f->printer);
+    while (g_hash_table_iter_next(&iterator, &key, &value))
+    {
+        cpdb_printer_obj_t *printer_obj = value;
+
+        if (strcmp(printer_obj->backend_name, backend) != 0
+            || g_hash_table_contains(reported, printer_obj->name))
+            continue;
+
+        g_hash_table_iter_remove(&iterator);
+        f->num_printers--;
+    }
+
+    g_hash_table_destroy(reported);
+}
+
 static void fetchPrinterListFromBackend(cpdb_frontend_obj_t *f, const char *backend)
 {
     int num_printers;
@@ -339,15 +415,8 @@ static void fetchPrinterListFromBackend(cpdb_frontend_obj_t *f, const char *back
         return;
     }
     logdebug("Fetched %d printers from backend %s\n", num_printers, backend);
-    g_variant_iter_init(&iter, printers);
-    while (g_variant_iter_loop(&iter, "(v)", &printer))
-    {
-        p = cpdbGetNewPrinterObj();
-        cpdbFillBasicOptions(p, printer);
-        if (f->last_saved_settings != NULL)
-            cpdbCopySettings(f->last_saved_settings, p->settings);
-        cpdbAddPrinter(f, p);
-    }
+    cpdbIngestPrinterList(f, printers);
+    g_variant_unref(printers);
 }
 
 bool cpdbRefreshPrinterList(cpdb_frontend_obj_t *f, const char *backend)
@@ -371,48 +440,10 @@ bool cpdbRefreshPrinterList(cpdb_frontend_obj_t *f, const char *backend)
         logerror("Error getting %s printer list : %s\n", backend, error->message); 
         return false; 
     } 
-    logdebug("Fetched %d printers from backend %s\n", num_printers, backend); 
-    g_variant_iter_init(&iter, printers); 
-    while (g_variant_iter_loop(&iter, "(v)", &printer)) 
-    { 
-        p = cpdbGetNewPrinterObj(); 
-        cpdbFillBasicOptions(p, printer); 
-        if (f->last_saved_settings != NULL) 
-            cpdbCopySettings(f->last_saved_settings, p->settings); 
-        cpdbAddPrinter(f, p); 
-    } 
- 
-    GHashTableIter iterator; 
-    gpointer key, value; 
- 
-    g_hash_table_iter_init(&iterator, f->printer); 
- 
-    while (g_hash_table_iter_next(&iterator, &key, &value)) { 
-        cpdb_printer_obj_t* printer_obj = (cpdb_printer_obj_t*)value; 
-        char* backend_name = printer_obj->backend_name; 
- 
-        // Compare the backend_name with the provided one 
-        if (strcmp(backend_name, backend) == 0) { 
-            // Check if backend_name is not in the printers hashtable 
-            g_variant_iter_init(&iter, printers); 
-            int printer_exists = 0;
-            while (g_variant_iter_loop(&iter, "(v)", &printer)) 
-            { 
-                cpdb_printer_obj_t *temp = cpdbGetNewPrinterObj();
-                cpdbFillBasicOptions(temp, printer);
-                if (strcmp(temp->name, printer_obj->name) == 0){
-                    printer_exists = 1;
-                    break;
-                }
-                cpdbDeletePrinterObj(temp);
-            }
-            if (printer_exists == 0)
-            {
-                g_hash_table_iter_remove(&iterator);
-                f->num_printers--;
-            }
-        }
-    }
+    logdebug("Fetched %d printers from backend %s\n", num_printers, backend);
+    cpdbIngestPrinterList(f, printers);
+    cpdbRemoveStalePrinters(f, backend, printers);
+    g_variant_unref(printers);
     return true;
 }
 
@@ -508,6 +539,7 @@ void cpdbActivateBackends(cpdb_frontend_obj_t *f) {
     while (g_hash_table_iter_next(&hash_iter, &key, &value)) {
         loginfo("Removing backend %s\n", (char *)key);
         g_hash_table_remove(f->backend, key);
+        f->num_backends--;
     }
 
     g_hash_table_destroy(existing_backends);

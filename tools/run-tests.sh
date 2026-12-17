@@ -2,6 +2,14 @@
 
 set -e -u
 
+# Keep leak detection enabled, but suppress the exit-time allocations held by
+# GLib's own GDBus worker threads. Suppressions are library-scoped, so leaks in
+# cpdb-libs itself are still reported. Set LSAN_OPTIONS explicitly to override.
+if test "x${LSAN_OPTIONS:-}" = x; then
+    LSAN_OPTIONS="suppressions=$(dirname $0)/lsan.supp"
+    export LSAN_OPTIONS
+fi
+
 LOG=run-tests.log
 FRONTEND=./cpdb-text-frontend
 

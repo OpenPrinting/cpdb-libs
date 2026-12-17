@@ -50,9 +50,7 @@ int main(void)
     }
 
     proxy = print_backend_proxy_new_sync(f->connection,
-                                         G_DBUS_PROXY_FLAGS_DO_NOT_AUTO_START |
-                                         G_DBUS_PROXY_FLAGS_DO_NOT_LOAD_PROPERTIES |
-                                         G_DBUS_PROXY_FLAGS_DO_NOT_CONNECT_SIGNALS,
+                                         0,
                                          CPDB_BACKEND_PREFIX "TEST",
                                          CPDB_BACKEND_OBJ_PATH, NULL, NULL);
     g_hash_table_insert(f->backend, g_strdup("TEST"), proxy);

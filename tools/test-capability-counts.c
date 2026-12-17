@@ -140,6 +140,9 @@ int main(int argc, char **argv)
     for (i = 0; i < num_ids; i++)
         fail |= check_printer(c, ids[i]);
 
+    g_dbus_connection_close_sync(c, NULL, NULL);
+    g_object_unref(c);
+    close(fds[0]);
     kill(backend, SIGTERM);
     return fail;
 }

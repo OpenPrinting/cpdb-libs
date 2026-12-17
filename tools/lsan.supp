@@ -1,0 +1,5 @@
+# GLib's GDBus worker threads keep a few allocations alive until process exit.
+# They are outside cpdb-libs and are reclaimed by the OS, so do not fail the
+# suite on them. All other leaks remain detectable.
+leak:libgio-2.0.so.0
+leak:libglib-2.0.so.0

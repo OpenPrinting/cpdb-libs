@@ -81,18 +81,41 @@ gboolean cpdbGetBoolean(const char *g)
 
 char *cpdbConcatSep(const char *s1, const char *s2)
 {
-    char *s = malloc(strlen(s1) + strlen(s2) + 2);
-    sprintf(s, "%s#%s", s1, s2);
+    size_t len;
+    char *s;
+
+    if (s1 == NULL || s2 == NULL)
+        return NULL;
+
+    len = strlen(s1) + strlen(s2) + 2;
+    s = malloc(len);
+    if (s == NULL)
+        return NULL;
+    snprintf(s, len, "%s#%s", s1, s2);
     return s;
 }
 
 char *cpdbConcatPath(const char *s1, const char *s2)
 {
-    char *s = malloc(strlen(s1) + strlen(s2) + 2);
+    size_t len;
+    char *s;
+
+    if (s1 == NULL || s2 == NULL)
+        return NULL;
+
+    /* An empty s1 has no trailing character to inspect and no directory
+     * to prepend, so the result is just s2. */
+    if (*s1 == '\0')
+        return strdup(s2);
+
+    len = strlen(s1) + strlen(s2) + 2;
+    s = malloc(len);
+    if (s == NULL)
+        return NULL;
     if (s1[strlen(s1) - 1] == '/')
-        sprintf(s, "%s%s", s1, s2);
+        snprintf(s, len, "%s%s", s1, s2);
     else
-        sprintf(s, "%s/%s", s1, s2);
+        snprintf(s, len, "%s/%s", s1, s2);
     return s;
 }
 
@@ -102,7 +125,6 @@ void cpdbUnpackStringArray(GVariant *variant, int num_val, char ***val)
 
     if (!num_val)
     {
-        printf("No supported values found.\n");
         *val = NULL;
         return;
     }
@@ -121,8 +143,8 @@ void cpdbUnpackStringArray(GVariant *variant, int num_val, char ***val)
     {
         g_variant_iter_loop(iter, "(s)", &str);
         array[i] = g_strdup(str);
-        printf(" %s\n", str);
     }
+    g_variant_iter_free(iter);
     *val = array;
 }
 
@@ -140,6 +162,7 @@ GVariant *cpdbPackStringArray(int num_val, char **val)
         g_variant_builder_add(builder, "(s)", "NA");
 
     values = g_variant_builder_end(builder);
+    g_variant_builder_unref(builder);
     return values;
 }
 
@@ -154,7 +177,8 @@ GVariant *cpdbPackMediaArray(int num_val, int (*margins)[4])
 							  margins[i][0], margins[i][1], margins[i][2], margins[i][3]);
 	}
 	
-	values = g_variant_new("a(iiii)", builder);
+	values = g_variant_builder_end(builder);
+	g_variant_builder_unref(builder);
 	return values;
 }
 
@@ -169,26 +193,34 @@ char *cpdbGetAbsolutePath(const char *file_path)
     if (file_path[0] == '~')
     {
         struct passwd *passwdEnt = getpwuid(getuid());
-        char *home = passwdEnt->pw_dir;
-	if (home == NULL)
-	  return NULL;
-	if (file_path[1] != '/' && file_path[1] != '\0')
-	  return NULL;
-	char *fp = malloc(sizeof(char) * (strlen(home) + strlen(file_path)));
-	if (fp == NULL)
-	  return NULL;
-        sprintf(fp, "%s%s", home, file_path + 1);
+        char *home;
+
+        if (passwdEnt == NULL || passwdEnt->pw_dir == NULL)
+            return NULL;
+        home = passwdEnt->pw_dir;
+        if (file_path[1] != '/' && file_path[1] != '\0')
+            return NULL;
+
+        size_t len = strlen(home) + strlen(file_path);
+        char *fp = malloc(len);
+        if (fp == NULL)
+            return NULL;
+        snprintf(fp, len, "%s%s", home, file_path + 1);
         return fp;
     }
+
     char *cwd = getcwd(NULL, 0);
     if (cwd == NULL)
-      return NULL;
-    char *fp = malloc(sizeof(char) * (strlen(cwd) + strlen(file_path) + 2));
+        return NULL;
+    size_t len = strlen(cwd) + strlen(file_path) + 2;
+    char *fp = malloc(len);
     if (fp == NULL)
-      return NULL;
-    sprintf(fp, "%s/%s", cwd, file_path);
+    {
+        free(cwd);
+        return NULL;
+    }
+    snprintf(fp, len, "%s/%s", cwd, file_path);
     free(cwd);
-    printf("%s\n", fp);
     return fp;
 }
 

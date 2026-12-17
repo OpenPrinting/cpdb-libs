@@ -349,6 +349,9 @@ void cpdbConnectToDBusAsync(cpdb_frontend_obj_t *f,
         return;
     }
 
+    /* This only reads local environment/config, it is not a D-Bus round trip,
+     * so it cannot block on a backend. The connection itself is created
+     * asynchronously below. */
     bus_addr = g_dbus_address_get_for_bus_sync(G_BUS_TYPE_SESSION, NULL, &error);
     if (bus_addr == NULL)
     {
@@ -403,9 +406,9 @@ void cpdbDisconnectFromDBus(cpdb_frontend_obj_t *f)
     g_clear_object(&f->connection);
 }
 
-/* Ingest a "a(v)" printer list into the frontend and drop printers of this
- * backend that are no longer reported. Shared by the synchronous and
- * asynchronous refresh paths so both behave identically. */
+/* Ingest a "a(v)" printer list into the frontend. Shared by the synchronous
+ * and asynchronous activation/refresh paths so printer handling stays in one
+ * place. */
 static void ingest_printer_list(cpdb_frontend_obj_t *f, GVariant *printers)
 {
     GVariantIter iter;
@@ -555,6 +558,7 @@ static void async_refresh_printers_cb (PrintBackend *proxy,
         logdebug("Fetched %d printers from backend %s\n", num_printers, r->backend);
         ingest_printer_list(f, printers);
         remove_stale_printers(f, r->backend, printers);
+        /* *_finish() transfers ownership of the printer list to us */
         g_variant_unref(printers);
     }
 
@@ -722,9 +726,14 @@ struct _cpdb_async_activate_obj
     void *user_data;
 
     GDBusProxy *dbus_proxy;
-    GHashTable *existing_backends; /* borrowed keys from f->backend */
-    GHashTable *pending_backends;  /* owned copies of backend suffixes */
+    /* Borrowed keys from f->backend, plus owned copies of the suffixes of the
+     * backends whose proxy is still being created. */
+    GHashTable *existing_backends;
+    GHashTable *pending_backends;
     int name_list_index;
+    /* pending_calls counts the proxy creations and printer fetches still
+     * running, listing_done is set when both name lists have been processed,
+     * and any_listing_ok records whether at least one of them could be read. */
     guint pending_calls;
     gboolean listing_done;
     gboolean any_listing_ok;
@@ -1325,7 +1334,7 @@ static void show_printers_async(cpdb_frontend_obj_t *f,
     a->f = f;
     a->caller_cb = caller_cb;
     a->user_data = user_data;
-    a->pending = g_hash_table_size(f->backend);
+    a->pending = g_hash_table_size(f->backend); // one D-Bus call per backend
 
     if (a->pending == 0)
     {
@@ -4485,7 +4494,16 @@ void unpack_options(int num_options,
     int i, j, num, width, length, l, r, t, b;
     GVariantIter *iter, *sub_iter;
     char *str, *name, *def, *group;
-    
+
+    /* Turn the backend's option and media variants into cpdb_options_t.
+     *
+     * Wire format:
+     *   options: a(sssia(s))    (name, group, default, num_choices, choices)
+     *   media:   a(siiia(iiii)) (name, width, length, num_margins, margins)
+     *
+     * The counts claimed by the backend are clamped to the number of children
+     * actually sent, so a malformed reply can never make us read past the
+     * array. */
     options->count = num_options;
     g_variant_get(opts_var, "a(sssia(s))", &iter);
     i = 0;
@@ -4533,7 +4551,8 @@ void unpack_options(int num_options,
         i++;
     }
     g_variant_iter_free(iter);
-    
+
+    /* Media entries use the same defensive clamping as the options above. */
     options->media_count = num_media;
     g_variant_get(media_var, "a(siiia(iiii))", &iter);
     i = 0;
@@ -4595,6 +4614,19 @@ void unpack_capabilities(int num_capabilities,
     char *str, *name, *human_name, *group, *human_group, *def, *choice_label;
     char *media_human_name;
 
+    /* Turn the backend's capability and media variants into
+     * cpdb_capabilities_t.
+     *
+     * Wire format:
+     *   capabilities: a(ssssisia(ss)ii)
+     *     (name, human name, group, human group, type, default,
+     *      num_choices, choices, range lower, range upper)
+     *   media: a(ssiiia(iiii))
+     *     (name, human name, width, length, num_margins, margins)
+     *
+     * As in unpack_options(), the claimed counts are clamped to what was
+     * really sent. The human-readable strings come from the backend and may
+     * be empty when no translation is available. */
     capabilities->count = num_capabilities;
     g_variant_get(caps_var, "a(ssssisia(ss)ii)", &iter);
     i = 0;
@@ -4660,6 +4692,7 @@ void unpack_capabilities(int num_capabilities,
     }
     g_variant_iter_free(iter);
 
+    /* Media entries use the same defensive clamping as the capabilities. */
     capabilities->media_count = num_media;
     g_variant_get(media_var, "a(ssiiia(iiii))", &iter);
     i = 0;

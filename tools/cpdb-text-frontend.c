@@ -122,6 +122,21 @@ int main(int argc, char **argv)
 
 static gpointer control_thread(gpointer user_data)
 {
+    /* Interactive driver of the text frontend: runs in its own thread,
+     * connects to D-Bus, prints the discovered printers and then executes one
+     * frontend call per command read from stdin.
+     *
+     * The commands are grouped as:
+     *   - connection and printer discovery
+     *   - printer visibility
+     *   - options, media and settings
+     *   - printer state
+     *   - default printers
+     *   - printing and pickling
+     *   - translations
+     *   - media geometry
+     *   - asynchronous helpers
+     */
     fflush(stdout);
     char buf[BUFSIZE];
 
@@ -140,6 +155,7 @@ static gpointer control_thread(gpointer user_data)
             g_message("Stopping front end..\n");
 	        return (NULL);
         }
+        /* Connection and backend handling */
         else if (strcmp(buf, "restart") == 0)
         {
             g_message("Restarting..\n");
@@ -150,6 +166,7 @@ static gpointer control_thread(gpointer user_data)
         {
             printf("CPDB v%s\n", cpdbGetVersion());
         }
+        /* Printer discovery and visibility */
         else if (strcmp(buf, "get-all-printers") == 0)
         {
             cpdbGetAllPrinters(f);
@@ -179,6 +196,7 @@ static gpointer control_thread(gpointer user_data)
             g_message("Unhiding temporary printers discovered by the backend..\n");
             f->hide_temporary=FALSE;
         }
+        /* Options, media and settings */
         else if (strcmp(buf, "get-all-options") == 0)
         {
             char printer_id[BUFSIZE];
@@ -305,6 +323,7 @@ static gpointer control_thread(gpointer user_data)
             }
             cpdbClearSettingFromPrinter(p, option_name);
         }
+        /* Printer state */
         else if (strcmp(buf, "get-state") == 0)
         {
             char printer_id[BUFSIZE];
@@ -347,6 +366,7 @@ static gpointer control_thread(gpointer user_data)
             }
             print_backend_call_ping_sync(p->backend_proxy, p->id, NULL, NULL);
         }
+        /* Default printers */
         else if (strcmp(buf, "get-default-printer") == 0)
         {
             cpdb_printer_obj_t *p = cpdbGetDefaultPrinter(f);
@@ -405,6 +425,7 @@ static gpointer control_thread(gpointer user_data)
                 puts(MESSAGE_PRINTER_NOT_FOUND);
             }
         }
+        /* Printing and pickling */
         else if (strcmp(buf, "print-file") == 0)
         {
             char printer_id[BUFSIZE], backend_name[BUFSIZE], file_path[BUFSIZE];
@@ -435,6 +456,7 @@ static gpointer control_thread(gpointer user_data)
             }
             cpdbPicklePrinterToFile(p, "~/.printer-pickle", f);
         }
+        /* Translations */
         else if (strcmp(buf, "get-option-translation") == 0)
         {
             char printer_id[BUFSIZE];
@@ -498,6 +520,7 @@ static gpointer control_thread(gpointer user_data)
             cpdbGetAllTranslations(p, locale);
             print_translations(p);
         }
+        /* Media geometry */
         else if (strcmp(buf, "get-media-size") == 0)
         {
             char printer_id[BUFSIZE];
@@ -533,6 +556,7 @@ static gpointer control_thread(gpointer user_data)
             for (int i = 0; i < num_margins; i++)
                 printf("%d %d %d %d\n", margins[i].left, margins[i].right, margins[i].top, margins[i].bottom);
         }
+        /* Asynchronous helpers: the callbacks run in the main context */
         else if (strcmp(buf, "acquire-details") == 0)
         {
             char printer_id[BUFSIZE];

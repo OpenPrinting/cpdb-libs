@@ -13,8 +13,8 @@
 
 static const char* MESSAGE_PRINTER_NOT_FOUND = "Printer not found";
 
-void display_help();
-gpointer control_thread(gpointer user_data);
+static void display_help(void);
+static gpointer control_thread(gpointer user_data);
 gpointer background_thread(gpointer user_data);
 
 cpdb_frontend_obj_t *f;
@@ -50,7 +50,7 @@ static void printOption(const cpdb_option_t *opt)
     printf(" --> DEFAULT: %s\n\n", opt->default_value);
 }
 
-static void printTranslations(cpdb_printer_obj_t *p)
+static void print_translations(cpdb_printer_obj_t *p)
 {
     GHashTableIter iter;
     gpointer key, value;
@@ -94,7 +94,7 @@ static void acquire_translations_callback(cpdb_printer_obj_t *p, int success, vo
     if (success)
     {
         g_message("Translations acquired for %s : %s\n", p->name, p->backend_name);
-        printTranslations(p);
+        print_translations(p);
     }
     else
         g_message("Could not acquire printer translations for %s : %s\n", p->name, p->backend_name);
@@ -120,7 +120,7 @@ int main(int argc, char **argv)
     return 0;
 }
 
-gpointer control_thread(gpointer user_data)
+static gpointer control_thread(gpointer user_data)
 {
     fflush(stdout);
     char buf[BUFSIZE];
@@ -496,7 +496,7 @@ gpointer control_thread(gpointer user_data)
                 continue;
             }
             cpdbGetAllTranslations(p, locale);
-            printTranslations(p);
+            print_translations(p);
         }
         else if (strcmp(buf, "get-media-size") == 0)
         {
@@ -569,7 +569,7 @@ gpointer control_thread(gpointer user_data)
     
 }
 
-void display_help()
+static void display_help(void)
 {
     g_message("Available commands .. ");
     printf("%s\n", "stop");

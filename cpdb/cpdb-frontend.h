@@ -57,6 +57,14 @@ typedef enum cpdb_printer_update_e {
 typedef void (*cpdb_printer_callback)(cpdb_frontend_obj_t *frontend_obj, cpdb_printer_obj_t *printer_obj, cpdb_printer_update_t update);
 
 /**
+ * Callbacks are invoked in the thread-default main context of the calling
+ * thread, so a main loop must be running there for asynchronous completion.
+ * A callback may also be invoked before the function returns (for invalid
+ * arguments, cache hits or an empty backend set). The frontend or printer
+ * object passed to a callback must stay alive until the callback runs:
+ * freeing it earlier (cpdbDeleteFrontendObj/cpdbDeletePrinterObj) while a call
+ * is in flight is not supported.
+ *
  * Callback for async functions
  *
  * @param printer_obj       Printer object
@@ -65,6 +73,16 @@ typedef void (*cpdb_printer_callback)(cpdb_frontend_obj_t *frontend_obj, cpdb_pr
  */
 typedef void (*cpdb_async_callback)(cpdb_printer_obj_t *printer_obj, int status, void *user_data);
 
+/**
+ * Callback for async frontend-level functions
+ *
+ * @param frontend_obj      Frontend instance
+ * @param status            Success status
+ * @param user_data         User data
+ */
+typedef void (*cpdb_async_frontend_callback)(cpdb_frontend_obj_t *frontend_obj, int status, void *user_data);
+
+/**
 /*********************definitions ***************************/
 
 /**
@@ -127,6 +145,30 @@ void cpdbDeleteFrontendObj(cpdb_frontend_obj_t *frontend_obj);
  * @param frontend_obj      Frontend instance to connect to DBus
  */
 void cpdbConnectToDBus(cpdb_frontend_obj_t *frontend_obj);
+
+/**
+ * Asynchronously connect to DBus, activate the CPDB backends and fetch printers.
+ *
+ * This is the non-blocking variant of cpdbConnectToDBus(). The connection and
+ * the backends are set up asynchronously in the thread-default main context of
+ * the calling thread, so a main loop has to be running for the operation to
+ * make progress and for the callback to be invoked.
+ *
+ * Do not use this while the background refreshing thread started by
+ * cpdbStartBackendListRefreshing() is running, as both modify the frontend
+ * state.
+ *
+ * @param frontend_obj      Frontend instance to connect to DBus
+ * @param caller_cb         Callback invoked when the operation is finished.
+ *                          status is TRUE when the connection was established
+ *                          and the name lists were read. Individual backends
+ *                          that fail to respond are logged and skipped, they
+ *                          do not make the whole operation fail.
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbConnectToDBusAsync(cpdb_frontend_obj_t *frontend_obj,
+                            cpdb_async_frontend_callback caller_cb,
+                            void *user_data);
 
 GDBusConnection *cpdbGetDbusConnection();
 
@@ -253,6 +295,22 @@ void cpdbPrintBasicOptions(const cpdb_printer_obj_t *p);
 void cpdbActivateBackends(cpdb_frontend_obj_t *f);
 
 /**
+ * Asynchronously activate the backends associated with the frontend object.
+ *
+ * Non-blocking variant of cpdbActivateBackends(). It discovers the available
+ * backends and fetches the printer list of the newly found ones without
+ * blocking the main loop. A main loop has to be running in the calling thread's
+ * thread-default main context for the operation to make progress.
+ *
+ * @param f                 Frontend instance
+ * @param caller_cb         Callback invoked when the operation is finished
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbActivateBackendsAsync(cpdb_frontend_obj_t *f,
+                               cpdb_async_frontend_callback caller_cb,
+                               void *user_data);
+
+/**
  * Start the background thread for refreshing the backend list.
  * 
  * @param f                Frontend instance
@@ -311,6 +369,58 @@ void cpdbHideTemporaryPrinters(cpdb_frontend_obj_t *f);
  * @param frontend_obj      Frontend instance
  */
 void cpdbUnhideTemporaryPrinters(cpdb_frontend_obj_t *f);
+
+/**
+ * Asynchronously hide the remote printers of the backend.
+ *
+ * Non-blocking variant of cpdbHideRemotePrinters().
+ *
+ * @param f                 Frontend instance
+ * @param caller_cb         Callback invoked when the operation is finished
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbHideRemotePrintersAsync(cpdb_frontend_obj_t *f,
+                                 cpdb_async_frontend_callback caller_cb,
+                                 void *user_data);
+
+/**
+ * Asynchronously unhide the remote printers of the backend.
+ *
+ * Non-blocking variant of cpdbUnhideRemotePrinters().
+ *
+ * @param f                 Frontend instance
+ * @param caller_cb         Callback invoked when the operation is finished
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbUnhideRemotePrintersAsync(cpdb_frontend_obj_t *f,
+                                   cpdb_async_frontend_callback caller_cb,
+                                   void *user_data);
+
+/**
+ * Asynchronously hide the temporary printers discovered by the backend.
+ *
+ * Non-blocking variant of cpdbHideTemporaryPrinters().
+ *
+ * @param f                 Frontend instance
+ * @param caller_cb         Callback invoked when the operation is finished
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbHideTemporaryPrintersAsync(cpdb_frontend_obj_t *f,
+                                    cpdb_async_frontend_callback caller_cb,
+                                    void *user_data);
+
+/**
+ * Asynchronously unhide the temporary printers discovered by the backend.
+ *
+ * Non-blocking variant of cpdbUnhideTemporaryPrinters().
+ *
+ * @param f                 Frontend instance
+ * @param caller_cb         Callback invoked when the operation is finished
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbUnhideTemporaryPrintersAsync(cpdb_frontend_obj_t *f,
+                                      cpdb_async_frontend_callback caller_cb,
+                                      void *user_data);
 
 /**
  * Read the file installed by the backend and create a proxy object
@@ -437,6 +547,35 @@ gboolean cpdbIsAcceptingJobs(cpdb_printer_obj_t *printer_obj);
  * @return                  Printer status
  */
 char *cpdbGetState(cpdb_printer_obj_t *printer_obj);
+
+/**
+ * Asynchronously update whether the printer is accepting jobs.
+ *
+ * Non-blocking variant of cpdbIsAcceptingJobs(). The result is stored in
+ * printer_obj->accepting_jobs when the callback is invoked with a success
+ * status.
+ *
+ * @param printer_obj       Printer object
+ * @param caller_cb         Callback invoked when the operation is finished
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbIsAcceptingJobsAsync(cpdb_printer_obj_t *printer_obj,
+                              cpdb_async_callback caller_cb,
+                              void *user_data);
+
+/**
+ * Asynchronously update the printer status.
+ *
+ * Non-blocking variant of cpdbGetState(). The result is stored in
+ * printer_obj->state when the callback is invoked with a success status.
+ *
+ * @param printer_obj       Printer object
+ * @param caller_cb         Callback invoked when the operation is finished
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbGetStateAsync(cpdb_printer_obj_t *printer_obj,
+                       cpdb_async_callback caller_cb,
+                       void *user_data);
 
 /**
  * Get all the different options and values supported by a printer.
@@ -566,6 +705,23 @@ char *cpdbPrintSocket(cpdb_printer_obj_t *p, char **jobid, const char *title);
  * @return                 True if the refresh was successful, false otherwise
  */
 bool cpdbRefreshPrinterList(cpdb_frontend_obj_t *f, const char *backend);
+
+/**
+ * Asynchronously refresh the printer list for a specific backend.
+ *
+ * Non-blocking variant of cpdbRefreshPrinterList(). A main loop has to be
+ * running in the calling thread's thread-default main context for the
+ * operation to make progress.
+ *
+ * @param f                 Frontend instance
+ * @param backend           Backend name
+ * @param caller_cb         Callback invoked when the operation is finished
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbRefreshPrinterListAsync(cpdb_frontend_obj_t *f,
+                                 const char *backend,
+                                 cpdb_async_frontend_callback caller_cb,
+                                 void *user_data);
 
 /**
  * Callback function for printer events.
@@ -731,7 +887,6 @@ char *cpdbGetChoiceTranslationFromTable(cpdb_printer_obj_t *printer_obj, const c
  * @return                  Translated name
  */
 char *cpdbGetGroupTranslation(cpdb_printer_obj_t *printer_obj, const char *group_name, const char *lang);
-
 
 /**
  * Get the translation for an option name provided by a printer, following

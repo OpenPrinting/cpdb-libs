@@ -66,6 +66,11 @@ if ! dbus-run-session -- ./test-capability-counts >> $LOG 2>&1; then
     exit 1
 fi
 
+if ! timeout 60 dbus-run-session -- ./test-async-frontend >> $LOG 2>&1; then
+    echo "FAIL: Async frontend test failed!"
+    exit 1
+fi
+
 echo "SUCCESS!"
 
 exit 0

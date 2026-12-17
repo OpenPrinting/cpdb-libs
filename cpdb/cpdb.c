@@ -194,22 +194,27 @@ char *cpdbGetAbsolutePath(const char *file_path)
 
 char *cpdbGetUserConfDir()
 {
-    char *config_dir = NULL, *env_xch, *env_home;
+    char *config_dir;
 
-    if (env_xch = getenv("XDG_CONFIG_HOME"))
-        config_dir = cpdbConcatPath(env_xch, "cpdb");
-    else if (env_home = getenv("HOME"))
-        config_dir = cpdbConcatPath(env_home, ".config/cpdb");
+    /* Use GLib's XDG handling instead of reading the environment directly:
+     * it applies the XDG rules ($XDG_CONFIG_HOME, falling back to
+     * $HOME/.config) and ignores relative paths, which would otherwise let
+     * the config location point anywhere. */
+    config_dir = cpdbConcatPath(g_get_user_config_dir(), "cpdb");
+    if (config_dir == NULL)
+        return NULL;
 
-    if (config_dir && (access(config_dir, R_OK) == 0 || mkdir(config_dir, CPDB_USRCONFDIR_PERM) == 0))
+    if (access(config_dir, R_OK) == 0 || mkdir(config_dir, CPDB_USRCONFDIR_PERM) == 0)
         return config_dir;
 
+    g_free(config_dir);
     return NULL;
 }
 
 char *cpdbGetSysConfDir()
 {
-    char *config_dir = NULL, *env_xcd, *path;
+    char *config_dir = NULL;
+    const char * const *dirs;
 
 #ifdef CPDB_SYSCONFDIR
     config_dir = cpdbConcatPath(CPDB_SYSCONFDIR, "cpdb");
@@ -218,25 +223,15 @@ char *cpdbGetSysConfDir()
     g_free(config_dir);
 #endif
 
-    if (env_xcd = getenv("XDG_CONFIG_DIRS"))
+    /* Same XDG handling as above for $XDG_CONFIG_DIRS (default /etc/xdg). */
+    for (dirs = g_get_system_config_dirs(); *dirs != NULL; dirs++)
     {
-        env_xcd = g_strdup(env_xcd);
-        path = strtok(env_xcd, ":");
-        while (path != NULL)
-        {
-            config_dir = cpdbConcatPath(path, "cpdb");
-            if (access(config_dir, R_OK) == 0 || mkdir(config_dir, CPDB_SYSCONFDIR_PERM) == 0)
-            {
-                free(env_xcd);
-                return config_dir;
-            }
-
-            free(config_dir);
-            path = strtok(NULL, ":");
-        }
-        free(env_xcd);
+        config_dir = cpdbConcatPath(*dirs, "cpdb");
+        if (access(config_dir, R_OK) == 0 || mkdir(config_dir, CPDB_SYSCONFDIR_PERM) == 0)
+            return config_dir;
+        g_free(config_dir);
     }
-        
+
     const char* static_path = "/etc/cpdb";
     if (access(static_path, R_OK) == 0 || mkdir(static_path, CPDB_SYSCONFDIR_PERM) == 0)
     {

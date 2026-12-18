@@ -1,4 +1,131 @@
-# CHANGES - Common Print Dialog Backends - Libraries - v2.0b8 - 2025-12-10
+# CHANGES - Common Print Dialog Backends - Libraries - v2.0b9 - 2026-12-17
+
+## CHANGES IN V2.0b9 (17th December 2026)
+
+- Asynchronous variants of the frontend API
+  All blocking frontend calls now have a non-blocking counterpart: connecting
+  to D-Bus, activating backends, listing and refreshing printers, showing and
+  hiding printers, querying printer state, printing, and translations. They
+  complete in the main context of the calling thread instead of freezing the
+  UI, which makes the library usable from GUI toolkits. The existing
+  synchronous API is unchanged.
+  (Issue #91, Pull requests #114 and #115)
+
+- Asynchronous variants for capabilities and translation quality
+  cpdbGetAllCapabilitiesAsync() mirrors cpdbGetAllCapabilities(), including
+  the locale ladder, the 3-way merge and the GetAllOptions fallback, and the
+  cpdbGet*TranslationWithQualityAsync() functions report the quality tier of
+  the found translation.
+  (Pull request #121)
+
+- Full printer capabilities API
+  Structures and methods for all printer capabilities, including creating and
+  deleting them, a 3-way capability merge, locale support and human-readable
+  strings.
+  (Pull request #95)
+
+- Translation-quality API
+  Translation lookups now report how good the match is (exact locale, base
+  language, English fallback or none) and capabilities are merged from all
+  available translation tiers.
+  (Pull request #100)
+
+- Support for containerized backends using socket path communication
+  The frontend can now reach backends across Snap/container boundaries when no
+  socket file is shared.
+  (Pull request #93)
+
+- Do not trust backend choice and margin counts beyond the data sent
+  Malformed values from a backend could cause out-of-bounds access.
+  (Pull request #106)
+
+- Do not crash on printer signals for unknown or removed printers
+  Also adds a regression test for it.
+  (Pull request #104)
+
+- Disconnect D-Bus signals to avoid a use-after-free
+  (Pull request #90)
+
+- Fix a double free of service_name in cpdbResurrectPrinterFromFile()
+  (Pull request #107)
+
+- Do not dereference a NULL options object when a backend call fails, free
+  the GError on the failure paths and write the whole print buffer
+  (Pull request #119)
+
+- Do not take configuration paths from the environment without the XDG rules
+  cpdbGetUserConfDir() and cpdbGetSysConfDir() use GLib's XDG APIs, so
+  relative paths can no longer redirect where configuration is read or
+  written.
+  (Pull request #117, code part)
+
+- Keep the printer pickle out of /tmp
+  Pickled printers are written to a private location instead of a predictable
+  temporary file.
+  (Pull request #103, OCU-01-021)
+
+- Re-register with the backend when resurrecting a printer
+  (Pull request #110)
+
+- Check the malloc() result in cpdbUnpackStringArray()
+  (Pull request #109)
+
+- `cpdb-text-frontend`: Do not print 3 copies of every job
+  (Commit d313e44)
+
+- Use the file name as job title in cpdbPrintFile()
+  (Pull request #108)
+
+- Fix GVariant builder/iterator leaks and the path helpers in cpdb.c
+  (Pull request #118)
+
+- Fix resource leaks on error paths in cpdb-frontend.c
+  (Pull request #98)
+
+- Fix leaks in the printer signal handlers and in the printer-list refresh
+  (Pull request #112)
+
+- Name the backend when the default printer cannot be retrieved
+  (Pull request #86)
+
+- Follow the function naming policy for static helpers
+  Static single-file helpers are renamed to lowercase names without the
+  cpdb prefix, and the text frontend helpers are made static. No behavior
+  change.
+  (Pull request #116)
+
+- CI: Add GitHub Actions workflows for build, test and CodeQL analysis
+  (Pull request #87)
+
+- CI: Multi-architecture build and test workflow for amd64, arm64, armhf and
+  riscv64
+  (Pull request #96)
+
+- CI: Add cppcheck static analysis
+  (Pull request #99)
+
+- CI: Run CodeQL only on push and pull_request, drop the weekly schedule
+  (Pull request #101)
+
+- CI: Set least-privilege permissions for the workflows
+  (Pull request #111)
+
+- Tests: Keep leak detection useful under AddressSanitizer
+  (Pull request #113)
+
+- Add libcpdb.la to LIBADD of libcpdb-frontend
+  (Pull request #89)
+
+- Drop the unused dependency on libcrypt
+  (Pull request #92)
+
+- Documentation: Document the CodeQL setup in the README
+  (Pull request #97)
+
+- Documentation: Document the D-Bus wire formats, the async helpers and the
+  text frontend command groups
+  (Pull request #117, documentation part)
+
 
 ## CHANGES IN V2.0b8 (10th December 2025)
 

@@ -2160,10 +2160,219 @@ static void cpdbMergeTranslationTiers(cpdb_capabilities_t *caps,
     }
 }
 
+typedef struct
+{
+    cpdb_printer_obj_t *p;
+    cpdb_async_capabilities_callback caller_cb;
+    void *user_data;
+
+    char *lang;
+    char *base_lang;
+    cpdb_capabilities_t *caps;
+    cpdb_capabilities_t *base_caps;
+    cpdb_capabilities_t *en_caps;
+    int stage; /* 0: exact locale, 1: base language, 2: English, 3: merge */
+} cpdb_async_caps_obj_t;
+
+static void async_caps_next(cpdb_async_caps_obj_t *a);
+
+static void async_caps_finish(cpdb_async_caps_obj_t *a, int status,
+                              cpdb_capabilities_t *caps)
+{
+    if (a->caller_cb)
+        a->caller_cb(a->p, status, caps, a->user_data);
+    else if (caps)
+        cpdbDeleteCapabilities(caps);
+
+    g_free(a->lang);
+    g_free(a->base_lang);
+    if (a->base_caps)
+        cpdbDeleteCapabilities(a->base_caps);
+    if (a->en_caps)
+        cpdbDeleteCapabilities(a->en_caps);
+    g_free(a);
+}
+
+/* The backend does not support GetAllCapabilities: fetch the options
+ * asynchronously instead and convert them, like the synchronous version. */
+static void async_caps_options_cb(cpdb_printer_obj_t *p, int status,
+                                  void *user_data)
+{
+    cpdb_async_caps_obj_t *a = user_data;
+
+    if (!status || p->options == NULL)
+    {
+        async_caps_finish(a, FALSE, NULL);
+        return;
+    }
+    async_caps_finish(a, TRUE, options_to_capabilities(p->options));
+}
+
+static void async_caps_fetch_cb(PrintBackend *proxy, GAsyncResult *res,
+                                gpointer user_data)
+{
+    cpdb_async_caps_obj_t *a = user_data;
+    GError *error = NULL;
+    int num_capabilities = 0, num_media = 0;
+    GVariant *var = NULL, *media_var = NULL;
+    cpdb_capabilities_t *caps = NULL;
+
+    if (!print_backend_call_get_all_capabilities_finish(proxy,
+                                                        &num_capabilities,
+                                                        &var,
+                                                        &num_media,
+                                                        &media_var,
+                                                        res,
+                                                        &error))
+    {
+        if (a->stage == 0
+            && g_error_matches(error, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD))
+        {
+            loginfo("cpdbGetAllCapabilitiesAsync: backend %s does not support "
+                    "GetAllCapabilities (%s) - falling back to GetAllOptions\n",
+                    a->p->backend_name, error->message);
+            g_clear_error(&error);
+            cpdbAcquireDetails(a->p, async_caps_options_cb, a);
+            return;
+        }
+
+        logerror("Error getting printer capabilities for %s %s : %s\n",
+                 a->p->id, a->p->backend_name,
+                 error ? error->message : "unknown error");
+        g_clear_error(&error);
+
+        if (a->stage == 0)
+        {
+            async_caps_finish(a, FALSE, NULL);
+            return;
+        }
+    }
+    else
+    {
+        caps = cpdbGetNewCapabilities();
+        unpack_capabilities(num_capabilities, var, num_media, media_var, caps);
+        g_variant_unref(var);
+        g_variant_unref(media_var);
+    }
+
+    if (a->stage == 0)
+        a->caps = caps;
+    else if (a->stage == 1)
+        a->base_caps = caps;
+    else
+        a->en_caps = caps;
+
+    a->stage++;
+    async_caps_next(a);
+}
+
+static void async_caps_next(cpdb_async_caps_obj_t *a)
+{
+    switch (a->stage)
+    {
+    case 0:
+        print_backend_call_get_all_capabilities(a->p->backend_proxy,
+                                                a->p->id,
+                                                a->lang,
+                                                NULL,
+                                                (GAsyncReadyCallback) async_caps_fetch_cb,
+                                                a);
+        return;
+    case 1:
+        /* Mirror the synchronous ladder: skip when the locale is English
+         * or has no region to fall back to. */
+        if (strcmp(a->lang, CPDB_FALLBACK_LOCALE) == 0 || a->base_lang == NULL)
+        {
+            a->stage++;
+            async_caps_next(a);
+            return;
+        }
+        print_backend_call_get_all_capabilities(a->p->backend_proxy,
+                                                a->p->id,
+                                                a->base_lang,
+                                                NULL,
+                                                (GAsyncReadyCallback) async_caps_fetch_cb,
+                                                a);
+        return;
+    case 2:
+        if (strcmp(a->lang, CPDB_FALLBACK_LOCALE) == 0
+            || (a->base_lang != NULL
+                && strcmp(a->base_lang, CPDB_FALLBACK_LOCALE) == 0))
+        {
+            a->stage++;
+            async_caps_next(a);
+            return;
+        }
+        print_backend_call_get_all_capabilities(a->p->backend_proxy,
+                                                a->p->id,
+                                                CPDB_FALLBACK_LOCALE,
+                                                NULL,
+                                                (GAsyncReadyCallback) async_caps_fetch_cb,
+                                                a);
+        return;
+    default:
+        break;
+    }
+
+    cpdbMergeTranslationTiers(a->caps, a->base_caps, a->en_caps);
+
+    /* Media sizes have no quality field; keep English as fallback */
+    if (a->en_caps)
+    {
+        GHashTableIter media_iter;
+        gpointer media_key, media_ptr;
+
+        g_hash_table_iter_init(&media_iter, a->caps->media);
+        while (g_hash_table_iter_next(&media_iter, &media_key, &media_ptr))
+        {
+            cpdb_capability_media_t *m = (cpdb_capability_media_t *) media_ptr;
+            cpdb_capability_media_t *en_m = g_hash_table_lookup(a->en_caps->media, m->name);
+
+            if (!en_m)
+                continue;
+            if (m->human_readable_name
+                && strcmp(m->human_readable_name, m->name) == 0
+                && en_m->human_readable_name
+                && strcmp(en_m->human_readable_name, m->name) != 0)
+            {
+                g_free(m->human_readable_name);
+                m->human_readable_name = g_strdup(en_m->human_readable_name);
+            }
+        }
+    }
+
+    cpdb_capabilities_t *caps = a->caps;
+    a->caps = NULL;
+    async_caps_finish(a, TRUE, caps);
+}
+
+void cpdbGetAllCapabilitiesAsync(cpdb_printer_obj_t *p,
+                                 const char *locale,
+                                 cpdb_async_capabilities_callback caller_cb,
+                                 void *user_data)
+{
+    cpdb_async_caps_obj_t *a;
+
+    if (p == NULL || p->backend_proxy == NULL)
+    {
+        logwarn("Invalid params: cpdbGetAllCapabilitiesAsync()\n");
+        if (caller_cb)
+            caller_cb(p, FALSE, NULL, user_data);
+        return;
+    }
+
+    a = g_new0(cpdb_async_caps_obj_t, 1);
+    a->p = p;
+    a->caller_cb = caller_cb;
+    a->user_data = user_data;
+    a->lang = g_strdup(locale ? locale : "");
+    a->base_lang = lang_base(a->lang);
+    async_caps_next(a);
+}
+
 cpdb_option_t *cpdbGetOption(cpdb_printer_obj_t *p,
                              const char *name)
-{
-    if (p == NULL || name == NULL) 
+{    if (p == NULL || name == NULL) 
     {
         logwarn("Invalid params: cpdbGetOption()\n");
         return NULL;
@@ -3488,6 +3697,7 @@ typedef struct
 {
     cpdb_printer_obj_t *p;
     cpdb_async_string_callback caller_cb;
+    cpdb_async_translation_callback quality_cb;
     void *user_data;
 
     cpdb_async_tr_call_t call;
@@ -3498,6 +3708,7 @@ typedef struct
     char *base;
     char *current_locale;
     int stage;            /* 0: exact, 1: base language, 2: English, 3: none */
+    cpdb_translation_quality_t quality;
 } cpdb_async_tr_obj_t;
 
 static void async_tr_next(cpdb_async_tr_obj_t *a);
@@ -3548,7 +3759,9 @@ static gboolean async_tr_finish_group(PrintBackend *proxy, gchar **out,
 
 static void async_tr_finish(cpdb_async_tr_obj_t *a, int status, const char *result)
 {
-    if (a->caller_cb)
+    if (a->quality_cb)
+        a->quality_cb(a->p, status, result, a->quality, a->user_data);
+    else if (a->caller_cb)
         a->caller_cb(a->p, status, result, a->user_data);
 
     g_free(a->raw_name);
@@ -3583,6 +3796,12 @@ static void async_tr_fetch_cb(PrintBackend *proxy,
 
     if (cpdbTrUsable(translation, a->raw_name))
     {
+        if (a->stage == 0)
+            a->quality = CPDB_TR_EXACT;
+        else if (a->stage == 1)
+            a->quality = CPDB_TR_LANG;
+        else
+            a->quality = CPDB_TR_FALLBACK_EN;
         async_tr_finish(a, TRUE, translation);
         g_free(translation);
         return;
@@ -3623,6 +3842,7 @@ static void async_tr_next(cpdb_async_tr_obj_t *a)
         break;
     default:
         /* No usable translation found anywhere: echo the raw name */
+        a->quality = CPDB_TR_NONE;
         async_tr_finish(a, TRUE, a->raw_name);
         return;
     }
@@ -3636,9 +3856,11 @@ static gboolean async_tr_cached(cpdb_printer_obj_t *p,
                                 const char *locale,
                                 const char *cache_key,
                                 cpdb_async_string_callback caller_cb,
+                                cpdb_async_translation_callback quality_cb,
                                 void *user_data)
 {
     const char *translation;
+    cpdb_translation_quality_t quality = CPDB_TR_NONE;
 
     if (p->locale == NULL || strcmp(p->locale, locale) != 0)
         return FALSE;
@@ -3649,9 +3871,48 @@ static gboolean async_tr_cached(cpdb_printer_obj_t *p,
 
     logdebug("Found translation=%s; for locale=%s;printer=%s#%s;\n",
              translation, locale, p->id, p->backend_name);
-    if (caller_cb)
+    if (cpdbTrUsable(translation, raw_name))
+        quality = CPDB_TR_EXACT;
+    if (quality_cb)
+        quality_cb(p, TRUE, translation, quality, user_data);
+    else if (caller_cb)
         caller_cb(p, TRUE, translation, user_data);
     return TRUE;
+}
+
+static void async_tr_start(cpdb_printer_obj_t *p,
+                           cpdb_async_tr_call_t call,
+                           cpdb_async_tr_finish_t finish,
+                           const char *raw_name,
+                           const char *extra,
+                           const char *locale,
+                           char *cache_key,
+                           cpdb_async_string_callback caller_cb,
+                           cpdb_async_translation_callback quality_cb,
+                           void *user_data)
+{
+    cpdb_async_tr_obj_t *a;
+
+    if (async_tr_cached(p, raw_name, locale, cache_key,
+                        caller_cb, quality_cb, user_data))
+    {
+        g_free(cache_key);
+        return;
+    }
+    g_free(cache_key);
+
+    a = g_new0(cpdb_async_tr_obj_t, 1);
+    a->p = p;
+    a->caller_cb = caller_cb;
+    a->quality_cb = quality_cb;
+    a->user_data = user_data;
+    a->call = call;
+    a->finish = finish;
+    a->raw_name = g_strdup(raw_name);
+    a->extra = g_strdup(extra);
+    a->locale = g_strdup(locale);
+    a->base = lang_base(locale);
+    async_tr_next(a);
 }
 
 void cpdbGetOptionTranslationAsync(cpdb_printer_obj_t *p,
@@ -3661,7 +3922,6 @@ void cpdbGetOptionTranslationAsync(cpdb_printer_obj_t *p,
                                    void *user_data)
 {
     char *cache_key;
-    cpdb_async_tr_obj_t *a;
 
     if (p == NULL || option_name == NULL || locale == NULL)
     {
@@ -3679,23 +3939,9 @@ void cpdbGetOptionTranslationAsync(cpdb_printer_obj_t *p,
     }
 
     cache_key = cpdbConcatSep(CPDB_OPT_PREFIX, option_name);
-    if (async_tr_cached(p, option_name, locale, cache_key, caller_cb, user_data))
-    {
-        g_free(cache_key);
-        return;
-    }
-    g_free(cache_key);
-
-    a = g_new0(cpdb_async_tr_obj_t, 1);
-    a->p = p;
-    a->caller_cb = caller_cb;
-    a->user_data = user_data;
-    a->call = async_tr_call_option;
-    a->finish = async_tr_finish_option;
-    a->raw_name = g_strdup(option_name);
-    a->locale = g_strdup(locale);
-    a->base = lang_base(locale);
-    async_tr_next(a);
+    async_tr_start(p, async_tr_call_option, async_tr_finish_option,
+                   option_name, NULL, locale, cache_key,
+                   caller_cb, NULL, user_data);
 }
 
 void cpdbGetChoiceTranslationAsync(cpdb_printer_obj_t *p,
@@ -3706,7 +3952,6 @@ void cpdbGetChoiceTranslationAsync(cpdb_printer_obj_t *p,
                                    void *user_data)
 {
     char *name_key, *cache_key;
-    cpdb_async_tr_obj_t *a;
 
     if (p == NULL || option_name == NULL || choice_name == NULL || locale == NULL)
     {
@@ -3727,24 +3972,9 @@ void cpdbGetChoiceTranslationAsync(cpdb_printer_obj_t *p,
     name_key = cpdbConcatSep(CPDB_OPT_PREFIX, option_name);
     cache_key = cpdbConcatSep(name_key, choice_name);
     g_free(name_key);
-    if (async_tr_cached(p, choice_name, locale, cache_key, caller_cb, user_data))
-    {
-        g_free(cache_key);
-        return;
-    }
-    g_free(cache_key);
-
-    a = g_new0(cpdb_async_tr_obj_t, 1);
-    a->p = p;
-    a->caller_cb = caller_cb;
-    a->user_data = user_data;
-    a->call = async_tr_call_choice;
-    a->finish = async_tr_finish_choice;
-    a->raw_name = g_strdup(choice_name);
-    a->extra = g_strdup(option_name);
-    a->locale = g_strdup(locale);
-    a->base = lang_base(locale);
-    async_tr_next(a);
+    async_tr_start(p, async_tr_call_choice, async_tr_finish_choice,
+                   choice_name, option_name, locale, cache_key,
+                   caller_cb, NULL, user_data);
 }
 
 void cpdbGetGroupTranslationAsync(cpdb_printer_obj_t *p,
@@ -3754,7 +3984,6 @@ void cpdbGetGroupTranslationAsync(cpdb_printer_obj_t *p,
                                   void *user_data)
 {
     char *cache_key;
-    cpdb_async_tr_obj_t *a;
 
     if (p == NULL || group_name == NULL || locale == NULL)
     {
@@ -3772,23 +4001,79 @@ void cpdbGetGroupTranslationAsync(cpdb_printer_obj_t *p,
     }
 
     cache_key = cpdbConcatSep(CPDB_GRP_PREFIX, group_name);
-    if (async_tr_cached(p, group_name, locale, cache_key, caller_cb, user_data))
+    async_tr_start(p, async_tr_call_group, async_tr_finish_group,
+                   group_name, NULL, locale, cache_key,
+                   caller_cb, NULL, user_data);
+}
+
+void cpdbGetOptionTranslationWithQualityAsync(cpdb_printer_obj_t *p,
+                                              const char *option_name,
+                                              const char *locale,
+                                              cpdb_async_translation_callback caller_cb,
+                                              void *user_data)
+{
+    char *cache_key;
+
+    if (p == NULL || option_name == NULL || locale == NULL || p->backend_proxy == NULL)
     {
-        g_free(cache_key);
+        logwarn("Invalid parameters: cpdbGetOptionTranslationWithQualityAsync()\n");
+        if (caller_cb)
+            caller_cb(p, FALSE, NULL, CPDB_TR_NONE, user_data);
         return;
     }
-    g_free(cache_key);
 
-    a = g_new0(cpdb_async_tr_obj_t, 1);
-    a->p = p;
-    a->caller_cb = caller_cb;
-    a->user_data = user_data;
-    a->call = async_tr_call_group;
-    a->finish = async_tr_finish_group;
-    a->raw_name = g_strdup(group_name);
-    a->locale = g_strdup(locale);
-    a->base = lang_base(locale);
-    async_tr_next(a);
+    cache_key = cpdbConcatSep(CPDB_OPT_PREFIX, option_name);
+    async_tr_start(p, async_tr_call_option, async_tr_finish_option,
+                   option_name, NULL, locale, cache_key,
+                   NULL, caller_cb, user_data);
+}
+
+void cpdbGetChoiceTranslationWithQualityAsync(cpdb_printer_obj_t *p,
+                                              const char *option_name,
+                                              const char *choice_name,
+                                              const char *locale,
+                                              cpdb_async_translation_callback caller_cb,
+                                              void *user_data)
+{
+    char *name_key, *cache_key;
+
+    if (p == NULL || option_name == NULL || choice_name == NULL
+        || locale == NULL || p->backend_proxy == NULL)
+    {
+        logwarn("Invalid parameters: cpdbGetChoiceTranslationWithQualityAsync()\n");
+        if (caller_cb)
+            caller_cb(p, FALSE, NULL, CPDB_TR_NONE, user_data);
+        return;
+    }
+
+    name_key = cpdbConcatSep(CPDB_OPT_PREFIX, option_name);
+    cache_key = cpdbConcatSep(name_key, choice_name);
+    g_free(name_key);
+    async_tr_start(p, async_tr_call_choice, async_tr_finish_choice,
+                   choice_name, option_name, locale, cache_key,
+                   NULL, caller_cb, user_data);
+}
+
+void cpdbGetGroupTranslationWithQualityAsync(cpdb_printer_obj_t *p,
+                                             const char *group_name,
+                                             const char *locale,
+                                             cpdb_async_translation_callback caller_cb,
+                                             void *user_data)
+{
+    char *cache_key;
+
+    if (p == NULL || group_name == NULL || locale == NULL || p->backend_proxy == NULL)
+    {
+        logwarn("Invalid parameters: cpdbGetGroupTranslationWithQualityAsync()\n");
+        if (caller_cb)
+            caller_cb(p, FALSE, NULL, CPDB_TR_NONE, user_data);
+        return;
+    }
+
+    cache_key = cpdbConcatSep(CPDB_GRP_PREFIX, group_name);
+    async_tr_start(p, async_tr_call_group, async_tr_finish_group,
+                   group_name, NULL, locale, cache_key,
+                   NULL, caller_cb, user_data);
 }
 
 void cpdbGetAllTranslations(cpdb_printer_obj_t *p,

@@ -21,6 +21,11 @@ static gboolean sockprint_done, sockprint_status;
 static char *sockprint_jobid, *sockprint_socket;
 static gboolean fileprint_done, fileprint_status;
 static char *fileprint_jobid;
+static gboolean caps_done, caps_status;
+static cpdb_capabilities_t *caps_result;
+static gboolean quality_done, quality_status;
+static char *quality_result;
+static cpdb_translation_quality_t quality_result_value;
 static gboolean last_remote_visible = TRUE, last_temporary_visible = TRUE;
 
 static void connect_done_cb(cpdb_frontend_obj_t *f, int status, void *user_data);
@@ -179,6 +184,20 @@ static gboolean on_get_group_translation(PrintBackend *object,
     return TRUE;
 }
 
+static gboolean on_get_all_capabilities(PrintBackend *object,
+                                        GDBusMethodInvocation *invocation,
+                                        const gchar *printer_id,
+                                        const gchar *locale,
+                                        gpointer user_data)
+{
+    print_backend_complete_get_all_capabilities(object, invocation, 1,
+        g_variant_new_parsed("[('media-type', 'Media Type', 'media', 'Media', 3, "
+                             "'plain', 1, [('plain', 'Plain')], 0, 0)]"),
+        1,
+        g_variant_new_parsed("[('a4', 'A4', 21000, 29700, 1, [(1, 2, 3, 4)])]"));
+    return TRUE;
+}
+
 static gboolean on_print_socket(PrintBackend *object,
                                 GDBusMethodInvocation *invocation,
                                 const gchar *printer_id,
@@ -227,6 +246,8 @@ static void on_bus_acquired(GDBusConnection *connection,
                      G_CALLBACK(on_get_group_translation), NULL);
     g_signal_connect(skeleton, "handle-print-socket",
                      G_CALLBACK(on_print_socket), NULL);
+    g_signal_connect(skeleton, "handle-get-all-capabilities",
+                     G_CALLBACK(on_get_all_capabilities), NULL);
     if (!g_dbus_interface_skeleton_export(G_DBUS_INTERFACE_SKELETON(skeleton),
                                          connection, CPDB_BACKEND_OBJ_PATH,
                                          &error))
@@ -297,6 +318,28 @@ static void socket_print_done_cb(cpdb_printer_obj_t *p, int fd, const char *jobi
     sockprint_socket = g_strdup(socket_path);
     if (fd >= 0)
         close(fd);
+    g_main_loop_quit(loop);
+}
+
+static void caps_done_cb(cpdb_printer_obj_t *p, int status,
+                         cpdb_capabilities_t *caps, void *user_data)
+{
+    caps_done = TRUE;
+    caps_status = status;
+    if (caps_result)
+        cpdbDeleteCapabilities(caps_result);
+    caps_result = caps;
+    g_main_loop_quit(loop);
+}
+
+static void quality_done_cb(cpdb_printer_obj_t *p, int status, const char *result,
+                            cpdb_translation_quality_t quality, void *user_data)
+{
+    quality_done = TRUE;
+    quality_status = status;
+    g_free(quality_result);
+    quality_result = g_strdup(result);
+    quality_result_value = quality;
     g_main_loop_quit(loop);
 }
 
@@ -568,6 +611,34 @@ int main(void)
             puts("PASS async translation error fallback");
         fail_translation = FALSE;
 
+        /* capabilities, including the locale ladder de_DE -> de -> en */
+        cpdbGetAllCapabilitiesAsync(p, "de_DE", caps_done_cb, NULL);
+        run_loop();
+        if (!caps_done || !caps_status || caps_result == NULL
+            || caps_result->count != 1
+            || g_hash_table_lookup(caps_result->table, "media-type") == NULL
+            || g_hash_table_lookup(caps_result->media, "a4") == NULL)
+        {
+            puts("FAIL async capabilities");
+            fail = 1;
+        }
+        else
+            puts("PASS async capabilities");
+
+        /* translation quality: de_DE falls back to the English translation */
+        cpdbGetOptionTranslationWithQualityAsync(p, "PageSize", "de_DE",
+                                                 quality_done_cb, NULL);
+        run_loop();
+        if (!quality_done || !quality_status || quality_result == NULL
+            || strcmp(quality_result, "Translated-en") != 0
+            || quality_result_value != CPDB_TR_FALLBACK_EN)
+        {
+            puts("FAIL async translation quality");
+            fail = 1;
+        }
+        else
+            puts("PASS async translation quality");
+
         /* print file: printFd is not implemented by the fake backend, so it
          * has to fall back to printSocket and stream the file data */
         sr = socket_reader_start();
@@ -631,6 +702,9 @@ int main(void)
     g_free(sockprint_jobid);
     g_free(sockprint_socket);
     g_free(fileprint_jobid);
+    if (caps_result)
+        cpdbDeleteCapabilities(caps_result);
+    g_free(quality_result);
     unlink(print_path);
     g_free(print_path);
     rmdir(temp_dir);

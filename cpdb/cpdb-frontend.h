@@ -94,6 +94,30 @@ typedef void (*cpdb_async_frontend_callback)(cpdb_frontend_obj_t *frontend_obj, 
 typedef void (*cpdb_async_string_callback)(cpdb_printer_obj_t *printer_obj, int status, const char *result, void *user_data);
 
 /**
+ * Callback for async translation functions which also reports the quality
+ *
+ * @param printer_obj       Printer object
+ * @param status            Success status
+ * @param result            Result string. It is owned by the library and only
+ *                          valid during the callback, copy it to keep it.
+ * @param quality           Quality of the found translation
+ * @param user_data         User data
+ */
+typedef void (*cpdb_async_translation_callback)(cpdb_printer_obj_t *printer_obj, int status, const char *result, cpdb_translation_quality_t quality, void *user_data);
+
+/**
+ * Callback for async capabilities functions
+ *
+ * @param printer_obj       Printer object
+ * @param status            Success status
+ * @param capabilities      Capabilities object. The caller owns it and has to
+ *                          free it with cpdbDeleteCapabilities(). NULL on
+ *                          failure.
+ * @param user_data         User data
+ */
+typedef void (*cpdb_async_capabilities_callback)(cpdb_printer_obj_t *printer_obj, int status, cpdb_capabilities_t *capabilities, void *user_data);
+
+/**
  * Callback for async printing functions
  *
  * @param printer_obj       Printer object
@@ -631,6 +655,25 @@ cpdb_capabilities_t *cpdbGetAllCapabilities(cpdb_printer_obj_t *printer_obj,
                                             const char *locale);
 
 /**
+ * Asynchronously get all capabilities and media supported by a printer.
+ *
+ * Non-blocking variant of cpdbGetAllCapabilities(), following the same locale
+ * fallback ladder and translation-quality merge.
+ *
+ * @param printer_obj       Printer object
+ * @param locale            BCP47 language tag for human-readable strings,
+ *                          or NULL to use raw option/choice names
+ * @param caller_cb         Callback invoked with the capabilities. The caller
+ *                          owns the capabilities object and has to free it
+ *                          with cpdbDeleteCapabilities().
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbGetAllCapabilitiesAsync(cpdb_printer_obj_t *printer_obj,
+                                 const char *locale,
+                                 cpdb_async_capabilities_callback caller_cb,
+                                 void *user_data);
+
+/**
  * Get a single cpdb_option_t struct corresponding to an option name for a printer.
  *
  * @param printer_obj       Printer object
@@ -1094,6 +1137,59 @@ char *cpdbGetChoiceTranslationWithQuality(cpdb_printer_obj_t *printer_obj, const
  *                          available)
  */
 char *cpdbGetGroupTranslationWithQuality(cpdb_printer_obj_t *printer_obj, const char *group_name, const char *lang, cpdb_translation_quality_t *quality);
+
+/**
+ * Asynchronously get the translation for an option, reporting its quality.
+ *
+ * Non-blocking variant of cpdbGetOptionTranslationWithQuality().
+ *
+ * @param printer_obj       Printer object
+ * @param option_name       Option name
+ * @param lang              BCP47 language tag to be used for translation
+ * @param caller_cb         Callback invoked with the translation and quality
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbGetOptionTranslationWithQualityAsync(cpdb_printer_obj_t *printer_obj,
+                                              const char *option_name,
+                                              const char *lang,
+                                              cpdb_async_translation_callback caller_cb,
+                                              void *user_data);
+
+/**
+ * Asynchronously get the translation for an option value, reporting its quality.
+ *
+ * Non-blocking variant of cpdbGetChoiceTranslationWithQuality().
+ *
+ * @param printer_obj       Printer object
+ * @param option_name       Option name
+ * @param choice_name       Option value
+ * @param lang              BCP47 language tag to be used for translation
+ * @param caller_cb         Callback invoked with the translation and quality
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbGetChoiceTranslationWithQualityAsync(cpdb_printer_obj_t *printer_obj,
+                                              const char *option_name,
+                                              const char *choice_name,
+                                              const char *lang,
+                                              cpdb_async_translation_callback caller_cb,
+                                              void *user_data);
+
+/**
+ * Asynchronously get the translation for an option group, reporting its quality.
+ *
+ * Non-blocking variant of cpdbGetGroupTranslationWithQuality().
+ *
+ * @param printer_obj       Printer object
+ * @param group_name        Group name
+ * @param lang              BCP47 language tag to be used for translation
+ * @param caller_cb         Callback invoked with the translation and quality
+ * @param user_data         User data to pass to the callback
+ */
+void cpdbGetGroupTranslationWithQualityAsync(cpdb_printer_obj_t *printer_obj,
+                                             const char *group_name,
+                                             const char *lang,
+                                             cpdb_async_translation_callback caller_cb,
+                                             void *user_data);
 
 
 /**

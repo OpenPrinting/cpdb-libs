@@ -447,13 +447,11 @@ static void remove_stale_printers(cpdb_frontend_obj_t *f,
     g_variant_iter_init(&vari, printers);
     while (g_variant_iter_loop(&vari, "(v)", &printer))
     {
-        GVariant *tuple = g_variant_get_variant(printer);
         const char *name = NULL;
 
-        g_variant_get_child(tuple, 1, "&s", &name);
+        g_variant_get_child(printer, 1, "&s", &name);
         if (name != NULL)
             g_hash_table_add(reported, g_strdup(name));
-        g_variant_unref(tuple);
     }
 
     g_hash_table_iter_init(&iterator, f->printer);
@@ -1147,8 +1145,8 @@ gboolean cpdbAddPrinter(cpdb_frontend_obj_t *f,
 
     loginfo("Adding printer %s %s\n", p->id, p->backend_name);
     cpdbDebugPrinter(p);
-    g_hash_table_insert(f->printer, cpdbConcatSep(p->id, p->backend_name), p);
-    f->num_printers++;
+    if (g_hash_table_insert(f->printer, cpdbConcatSep(p->id, p->backend_name), p))
+        f->num_printers++;
 
     return TRUE;
 }

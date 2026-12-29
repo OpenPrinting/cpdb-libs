@@ -662,7 +662,20 @@ int main(void)
             puts("PASS async print file");
         g_free(received);
 
+        /* refresh: the backend still reports p1 */
+        cpdbRefreshPrinterListAsync(f, "TEST", refresh_done_cb, NULL);
+        run_loop();
+        if (!refresh_done || !refresh_status || f->num_printers != 1)
+        {
+            printf("FAIL async refresh with p1 left %d printers\n",
+                   f->num_printers);
+            fail = 1;
+        }
+        else
+            puts("PASS async refresh kept p1");
+
         /* refresh: the backend stops reporting p1 */
+        refresh_done = refresh_status = FALSE;
         expose_printer = FALSE;
         cpdbRefreshPrinterListAsync(f, "TEST", refresh_done_cb, NULL);
         run_loop();

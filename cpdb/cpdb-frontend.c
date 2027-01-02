@@ -660,7 +660,7 @@ void cpdbActivateBackends(cpdb_frontend_obj_t *f) {
         if (error) {
             logerror("Couldn't get service names (%s): %s",
                      name_lists[i], error->message);
-            g_error_free(error);
+            g_clear_error(&error);
             continue;
         }
 

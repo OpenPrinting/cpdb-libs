@@ -4402,7 +4402,8 @@ void cpdbAcquireTranslations(cpdb_printer_obj_t *p,
 
     if (p->locale != NULL && strcmp(locale, p->locale) == 0)
     {
-        caller_cb(p, TRUE, user_data);
+        if (caller_cb)
+            caller_cb(p, TRUE, user_data);
         return;
     }
 
